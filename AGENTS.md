@@ -2,6 +2,12 @@
 
 本文件面向在此仓库中工作的编码代理和贡献者。面向用户的安装、命令教程在 [README.md](README.md)；这里记录软件边界、架构、必须保持的不变量和验证方法。**改变行为、命令或限制时，同时更新两份文档。**
 
+## 分支
+
+- `main` 只保留 Windows 实现，面向用户发布。
+- `dev` 是 Windows / Unix 混合开发分支，包含尚未在 Unix 构建、实测的 `cfg(unix)` 路径（symlink、`SIGSTOP` 等）。Unix 相关说明只放在 AGENTS.md，不要写进 README 等面向用户的文档。
+- Windows 通用修复应同步回 `main`；Unix 专用改动只提交到 `dev`，不要合回 `main`。
+
 ## 定位与硬约束
 
 - dvm 是外部的 Rust 命令行工具，对官方 DeepSeek Harness Desktop 的固定 profile 路径做目录链接切换，行为参考 nvm / pyenv：版本库、当前版本链接、切换前处理运行中的进程。
