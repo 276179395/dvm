@@ -1,0 +1,290 @@
+# dvm 使用教程
+
+`dvm` 用来给官方 DeepSeek Harness Desktop 切换 **profile**。一个 profile 保存一套 Desktop 插件、设置和 patch。dvm 把真实的 profile 目录收进自己的版本库，再让固定路径 `$DSH_HOME/profiles/desktop` 指向版本库中的某一个版本；切换版本时，只更换这个目录链接。
+
+它的用法类似 nvm / pyenv：安装多个版本，选一个作为当前版本。区别是 dvm 管理的是 Desktop profile 目录，不负责安装或升级 DSH 本体。dvm 不是 DSH 官方组件，不修改 DSH 程序。
+
+> 目前以 **Windows 10/11 x64** 为主要支持平台，使用 NTFS junction，不需要管理员权限或开发者模式。Unix 分支保留了代码，但尚未验证。
+
+## 1. 用现成的 dvm.exe
+
+### 1.1 准备
+
+你需要：
+
+- 已安装并至少启动过一次官方 DSH Desktop，这样 profile 目录已经存在。
+- 仓库构建好的 `target\release\dvm.exe`，或发布包里提供的 `dvm.exe`。
+- 一个**独立于 DSH Desktop 的终端**，例如 Windows Terminal、PowerShell 或 cmd。不要在 DSH 自己的终端或工具里运行切换命令：dvm 会先结束整个 DSH 进程树，如果在树内运行就会先杀掉自己，因此它会直接拒绝。
+
+以下示例假设 `dvm` 已经可以直接调用。如果还没有加入 `PATH`，在仓库目录中把 `dvm` 换成 `.\target\release\dvm.exe` 即可：
+
+```powershell
+cd C:\path\to\dvm
+.\target\release\dvm.exe --version
+.\target\release\dvm.exe status
+```
+
+如果希望以后直接输入 `dvm`，可以把 exe 放到 `%USERPROFILE%\bin` 并把这个目录加入用户 `PATH`（只需执行一次，然后打开新终端）：
+
+```powershell
+$dvmDir = Join-Path $env:USERPROFILE 'bin'
+New-Item -ItemType Directory -Force -Path $dvmDir | Out-Null
+Copy-Item .\target\release\dvm.exe (Join-Path $dvmDir 'dvm.exe') -Force
+
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($userPath -split ';') -notcontains $dvmDir) {
+    [Environment]::SetEnvironmentVariable('Path', "$dvmDir;$userPath", 'User')
+}
+```
+
+`dvm status` 是只读的：它显示采用的 DSH 数据目录、Desktop profile 路径、检测到的 Desktop 进程，以及各会话当前被判定的工作状态。先确认前两项是你预期的位置；如果 dvm 没有发现正在运行的 Desktop，或者你用的是便携版，请看[路径和环境变量](#4-路径和环境变量)。
+
+### 1.2 接管当前 profile：`init`
+
+第一次使用要先把现有 profile 交给 dvm 管理。最简单的是先保存好任务、完全退出 Desktop，然后在独立终端运行：
+
+```powershell
+dvm init default
+```
+
+这一步会把现有的真实 `desktop` 目录**移动**到 `%USERPROFILE%\.dsh\dvm\versions\default`，并让原来的 `profiles\desktop` 变成指向它的 junction。`default` 只是给这个初始版本起的名字，可以换成其他合法名称：
+
+- 名称以 ASCII 字母或数字开头，最长 80 个字符；
+- 只能包含 ASCII 字母、数字、`-`、`_`、`.`；
+- 不能以 `.` 结尾，也不能是 `CON`、`NUL`、`COM1` 这类 Windows 保留名。
+
+如果运行 `init` 时 Desktop 还开着，dvm 会先检查任务状态；空闲或状态明确时会直接结束 Desktop，有活动任务或无法确认时会让你选择处理方式（见[Desktop 正在运行怎么办](#3-desktop-正在运行怎么办)）。完成后重新打开 Desktop，应该仍是原来的环境。
+
+```powershell
+dvm list       # 应看到 * default
+dvm current    # 输出 default
+```
+
+`init` 不是备份命令：它接管的是当前唯一的真实目录。若需要保留一份独立副本，接管后用 `dvm create`。
+
+### 1.3 创建一个可切换的变体：`create`
+
+```powershell
+# 从 default 复制出一个独立版本 work；新版本不会自动激活
+dvm create work --from default
+
+# 把 desktop 链接切到 work
+dvm use work
+```
+
+如果当时还开着 Desktop，`create`（来源是当前活动版本时）和 `use` 会按下一节的规则先结束它；切换本身**不会自动启动** Desktop，完成后请手动重新打开。
+
+`work` 是一份独立副本。重新打开 Desktop 后，在这个 profile 中安装的插件、设置的 patch 只写入 `work`，不会写回 `default`。dvm 复制 profile 时会保留 `node_modules` 中的目录链接，并把指向源版本内部的链接改到副本内的对应位置；因此请用 `dvm create` 克隆，不要用普通文件复制代替。
+
+确认新版本可用后再切回去：
+
+```powershell
+dvm use default
+# 重新打开 Desktop
+```
+
+### 1.4 日常命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `dvm init [名字]` / `dvm adopt <名字>` | 接管尚未受管的真实 `desktop` 目录；名字默认 `default`。已经是链接或不存在时报错。 |
+| `dvm use <名字>` / `dvm switch <名字>` | 把 `desktop` 链接切到已有版本。版本不存在等错误会在结束 Desktop **之前**检查；已激活时是无操作。只切链接，不启动 Desktop。 |
+| `dvm create <名字> [--from <来源>]` / `dvm clone ...` | 从当前 profile 或指定来源复制一个新版本；来源可以是版本名，也可以是路径。新版本不会自动激活。 |
+| `dvm list` / `dvm ls` | 列出所有版本，`*` 标出当前版本；未接管的真实目录、悬空或未知链接也会显示。 |
+| `dvm current` / `dvm cur` | 输出当前版本名。 |
+| `dvm status` / `dvm st` | 只读检查路径、Desktop 进程树和工作状态，不结束任何进程。 |
+| `dvm rename <旧名> <新名>` | 重命名未激活的版本。 |
+| `dvm remove <名字>` / `dvm rm <名字>` | 删除未激活的版本目录。会要求确认；非交互场景要加 `--yes`。删除不可恢复。 |
+
+所有命令都可以加 `--help` 查看内置帮助，例如 `dvm use --help`。
+
+## 2. 版本库在哪里
+
+默认布局如下，箭头表示目录链接，不是复制：
+
+```text
+%USERPROFILE%\.dsh\
+  profiles\
+    desktop  ────────►  dvm\versions\work\
+  dvm\
+    versions\
+      default\              真实的 profile 目录
+      work\                 由 dvm create 复制出的真实目录
+    lock                    防止两个 dvm 同时修改版本库
+  sessions\                 由 DSH 写入；dvm 只读取它来判断任务状态
+```
+
+- `init`、`use`、`create` 会通过目录链接切换，所以 Desktop 的固定入口始终是 `profiles\desktop`。
+- `rename`、`remove` 不允许作用于当前激活的版本。想删除 `work`，先 `dvm use default` 或另一个版本。
+- 切换后已经在内存中的旧 Desktop 进程不会热更新；所有模式最后都会结束它，请等 dvm 完成后再重新打开 Desktop。
+
+## 3. Desktop 正在运行怎么办
+
+当操作需要改动当前正被 Desktop 使用的 profile 时——`use`、`init`/`adopt`，以及从活动 profile 内取源的 `create`——dvm 会先检查 Desktop 和任务状态：
+
+- **Desktop 没在运行**：直接操作。
+- **在运行，日志确认空闲且状态明确**：不提问，直接结束整个 Desktop 进程树再操作。
+- **有活动任务，或状态无法确定**：交互终端会显示三个选择；非交互环境必须用 `--on-busy` 明确指定，否则报错，不结束进程也不改 profile。
+
+三个选择的区别：
+
+| 选择 | 等什么 | 代价 |
+| --- | --- | --- |
+| `kill` | 不等，立刻结束整个 Desktop 进程树 | 正在生成的回答、工具调用、后台作业和排队消息都会丢失。 |
+| `safe` | 等到安全点：没有在途工具调用、运行中的后台作业、排队消息，并且日志状态能确定 | 可能在一次工具调用完成后、模型还在继续生成时结束。它**不是**事务性 checkpoint：回合可能没有结束，之后的内存中进度会丢；已经落盘的文件和工具结果仍在。 |
+| `wait` | 等到当前所有回合、步骤、工具调用、后台作业和排队消息都完成，且日志状态能确定 | 最不容易打断任务，但可能要等很久；期间又发新消息会延长等待。 |
+
+三种选择最后都会结束当前 Desktop 并切换链接；**切换后要重新打开 Desktop**。
+
+交互提示接受 `1`/`2`/`3` 或 `kill`/`safe`/`wait`。非交互使用时：
+
+```powershell
+dvm use work --on-busy kill
+
+dvm use work --on-busy safe --poll-ms 100
+dvm use work --on-busy wait --timeout 1800
+
+# init、adopt、create 也接受同一组选项
+dvm init default --on-busy wait --timeout 600
+```
+
+- `--timeout <秒>` 只对 `safe`/`wait` 生效。等待超时会取消并退出，Desktop 保持运行，profile 不变。
+- `--poll-ms <毫秒>` 调整状态轮询间隔，默认 50，允许 20–5000。
+- 等待时终端会打印状态。要取消请按 `Ctrl+C`；不要直接关闭终端或强杀 dvm 进程。取消后 profile 不变。
+
+### 这些判定有多可靠
+
+dvm 是外挂工具，只能重放 DSH 写入 `$DSH_HOME/sessions` 的日志，没有 DSH 提供的暂停或 checkpoint 接口，所以 safe / wait 都是**保守的启发式判定**：
+
+- 日志中的未知事件、损坏或读不完整的最后一行不会被忽略；状态无法确定时，safe / wait 会继续等，直到恢复、超时或你取消。
+- dvm 无法看到工具启动的、完全独立于 DSH 日志之外的后台进程。这类后台写入无法纳入 safe / wait 判定。
+- DSH 升级改动日志格式时，dvm 可能变得更保守，需要更新版本才能识别新事件。
+- dvm 工作时请不要再启动 Desktop。结束旧进程后、替换链接前，dvm 会再检查一次；如果发现新的 Desktop 就放弃切换并报错。
+- 只影响 Desktop 固定的 `profiles\desktop`。`dsh --profile web` 等其他独立实例不受影响，也不由 dvm 管理。
+
+## 4. 路径和环境变量
+
+通常不需要配置。需要自定义时，在**同一个终端/环境中**设置变量后再运行 dvm；如果 Desktop 本身也使用自定义 `DSH_HOME`，两边必须一致。
+
+| 变量 | 含义 |
+| --- | --- |
+| `DSH_HOME` | DSH 数据目录，默认 `%USERPROFILE%\.dsh`。Desktop profile 固定为 `%DSH_HOME%\profiles\desktop`。 |
+| `DVM_HOME` | 版本库根目录，默认 `%DSH_HOME%\dvm`，下面是 `versions` 和 `lock`。接管并切换后不要再改；链接不会自动跟着搬。 |
+| `DVM_DSH_EXE` | 官方 Desktop 可执行文件的完整路径，用于识别进程。默认会查找 `%LOCALAPPDATA%\Programs\DeepSeek Harness\DeepSeek Harness.exe`，并辅助用 `dsh-desktop-host` 命令行特征识别。新安装位置或便携版识别不到时设置它。 |
+
+例如只在当前 PowerShell 会话中临时设置：
+
+```powershell
+$env:DSH_HOME = 'D:\dsh-data'
+dvm status
+```
+
+`dvm status` 会打印最终采用的路径和识别方式。Windows 用户环境变量可在系统设置中修改，或用 `[Environment]::SetEnvironmentVariable('DVM_DSH_EXE', 'D:\Apps\DeepSeek Harness\DeepSeek Harness.exe', 'User')` 写入用户环境；新开的终端才会读取。
+
+## 5. 常见问题
+
+**dvm 说它在 DSH 进程树内。**
+
+切换会结束整棵 Desktop 进程树，包括当前 dvm。请从系统开始菜单单独打开 Windows Terminal 或 PowerShell 再运行，不要在 DSH 的终端、任务或工具里运行切换命令。
+
+**`init` 说 profile 已经是链接，或不是普通目录。**
+
+说明它已经被 dvm 接管（用 `dvm list` / `dvm current` 查看），或者被其他工具做成了链接。dvm 不会贸然接管来历不明的链接，以免删除错误的目标。
+
+**`init` 说找不到 profile。**
+
+先启动一次 Desktop，让它创建 `profiles\desktop`；或者检查 `DSH_HOME` 是否指到了正确位置。
+
+**Desktop 明明开着，`dvm status` 却没识别到。**
+
+确认程序位置，并设置 `DVM_DSH_EXE`。自定义安装路径、便携版或测试版尤其需要。改完后重新打开终端再运行 `dvm status`。
+
+**`safe` / `wait` 一直不满足，或等得比预想久。**
+
+任务可能在等审批、还有排队消息，或遇到了无法确定的日志。看 `dvm status` 输出的状态；用 `--timeout` 限定等待，或按 `Ctrl+C` 取消后用 `--on-busy kill` / `safe` 重试。超时或取消不会动 profile。
+
+**切换完成后 Desktop 看起来还是旧环境。**
+
+切换时 Desktop 必须先完全退出，dvm 不会替你重新打开。请重新启动 Desktop；如果它仍在运行，说明切换没有成功或你打开的是另一个实例。用 `dvm current` 和 `dvm list` 检查链接指向。
+
+**`rename` 或 `remove` 拒绝执行。**
+
+目标当前已激活。先用 `dvm use` 切到另一个版本，再重命名或删除它。
+
+### 还原为普通目录（卸载 dvm）
+
+dvm 没有常驻服务，也不写注册表。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。以下示例假设使用默认路径，且要还原的是 `default`：
+
+```powershell
+# 只删除 junction 本身；不要对链接执行 Remove-Item -Recurse
+cmd /c rmdir "$env:USERPROFILE\.dsh\profiles\desktop"
+
+# 把真实目录移回固定位置；如果要保留的是 work，就把路径中的 default 改成 work
+Move-Item "$env:USERPROFILE\.dsh\dvm\versions\default" `
+          "$env:USERPROFILE\.dsh\profiles\desktop"
+```
+
+确认 Desktop 恢复正常后，才可以删除不再需要的 `%USERPROFILE%\.dsh\dvm` 和 `dvm.exe`。如果设置过 `DVM_HOME`、`DSH_HOME`，请使用对应的实际路径。不要用递归删除命令直接删除一个 junction。
+
+## 6. 用 Rust 从源码构建
+
+源码在 <https://github.com/276179395/dvm>。从仓库构建时先克隆：
+
+```powershell
+git clone https://github.com/276179395/dvm.git
+cd dvm
+```
+
+### 6.1 工具链
+
+1. 安装 [Rust](https://rustup.rs)。在 Windows 上使用 rustup 默认的 `stable-x86_64-pc-windows-msvc` 工具链。
+2. 安装 Visual Studio Build Tools 2022（或相应的 Build Tools），勾选 **“使用 C++ 的桌面开发”**，包含 MSVC 编译器、链接器和 Windows SDK。只装 rustup 而缺链接器时，cargo 会在链接阶段报错。
+3. 打开新的 PowerShell 验证：
+
+```powershell
+rustc --version
+cargo --version
+rustup show active-toolchain
+```
+
+项目使用 Rust 2024 edition，请使用 **Rust 1.88 或更新版本**；当前版本在 rustc 1.100.0、stable MSVC 上完成过验证。首次构建需要联网下载 crate 并编译依赖。
+
+### 6.2 构建和运行
+
+在仓库根目录：
+
+```powershell
+cargo build --release
+
+# release 产物
+.\target\release\dvm.exe --version
+.\target\release\dvm.exe --help
+
+# 不构建 release 也可以直接运行
+cargo run -- --help
+```
+
+release 二进制是 `target\release\dvm.exe`，可以按 1.1 节的两种方式直接运行或放入 `PATH`。也可以让 Cargo 安装到它自己的 bin 目录（通常已经在用户 `PATH` 中）：
+
+```powershell
+cargo install --path . --locked
+# 已安装过且改了源码时：
+cargo install --path . --locked --force
+```
+
+之后在新终端里用 `dvm --version` 验证。`cargo install` 不会替你接管 profile，首次使用仍然要运行 `dvm init`。
+
+### 6.3 修改源码后的检查
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+
+单元测试和端到端测试都使用临时 `DSH_HOME`；端到端测试用带标记的假 Desktop 进程，不会接触真实 profile，也不会结束真实 Desktop。源码结构、切换与等待机制的维护约束见 [AGENTS.md](AGENTS.md)。
+
+## 7. 许可证
+
+dvm 以 [MIT 许可证](LICENSE)发布，版权所有 © 2026 dyh64。

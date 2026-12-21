@@ -1,0 +1,413 @@
+#![cfg(windows)]
+
+//! End-to-end switching tests against a disposable DSH_HOME.
+//!
+//! A small PowerShell process whose command line contains a unique marker
+//! stands in for a DSH Desktop process tree. The production detector supports
+//! this marker only when DVM_DSH_CMDLINE_MARKER is set explicitly, so these
+//! tests never see or touch the real Desktop running on the developer machine.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const DVM: &str = env!("CARGO_BIN_EXE_dvm");
+
+struct Env {
+    _dir: TempDir,
+    home: PathBuf,
+    sessions: PathBuf,
+    marker: String,
+}
+
+impl Env {
+    fn new(marker: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("dsh-home");
+        fs::create_dir_all(home.join("profiles").join("desktop")).unwrap();
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            home.join("profiles").join("desktop").join("settings.json"),
+            "default",
+        )
+        .unwrap();
+        fs::write(
+            home.join("profiles")
+                .join("desktop")
+                .join("only-default.txt"),
+            "v1",
+        )
+        .unwrap();
+        let env = Self {
+            _dir: dir,
+            home,
+            sessions,
+            marker: marker.to_string(),
+        };
+        let out = env.run(&["init", "default"]);
+        assert!(out.status.success(), "init failed: {}", stderr(&out));
+        let out = env.run(&["create", "work", "--from", "default"]);
+        assert!(out.status.success(), "create failed: {}", stderr(&out));
+        fs::write(env.version("work").join("settings.json"), "work").unwrap();
+        env
+    }
+
+    fn version(&self, name: &str) -> PathBuf {
+        self.home.join("dvm").join("versions").join(name)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(DVM);
+        cmd.args(args)
+            .env("DSH_HOME", &self.home)
+            .env("DVM_DSH_CMDLINE_MARKER", &self.marker)
+            .env_remove("DVM_HOME")
+            .env_remove("DVM_DSH_EXE")
+            .env_remove("DVM_DSH_CMDLINE_MARKER_NOT_SET");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn assert_uses(&self, expected: &str) {
+        let out = self.run(&["current"]);
+        assert!(out.status.success(), "current failed: {}", stderr(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        let got = fs::read_to_string(
+            self.home
+                .join("profiles")
+                .join("desktop")
+                .join("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            got, expected,
+            "the link must resolve to the selected profile"
+        );
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+struct FakePid {
+    child: Child,
+}
+
+impl FakePid {
+    fn spawn(marker: &str) -> Self {
+        // A trailing comment lets the marker appear in PowerShell's -Command
+        // argument while Start-Sleep keeps the process alive until DVM kills it.
+        let script = format!("Start-Sleep -Seconds 120 # {marker}");
+        let child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start fake DSH process");
+        thread::sleep(Duration::from_millis(300));
+        Self { child }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for FakePid {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn session_path(env: &Env) -> PathBuf {
+    let dir = env.sessions.join("test-project").join("test-session");
+    fs::create_dir_all(&dir).unwrap();
+    dir.join("session.v4.jsonl.zstd")
+}
+
+fn append_frame(path: &Path, events: &[Value]) {
+    let mut text = String::new();
+    for event in events {
+        text.push_str(&event.to_string());
+        text.push('\n');
+    }
+    let frame = zstd::bulk::compress(text.as_bytes(), 1).unwrap();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(&frame).unwrap();
+    file.flush().unwrap();
+}
+
+fn event(seq: u64, at: i64, kind: &str, data: Value) -> Value {
+    json!({"seq": seq, "time": at, "type": kind, "data": data})
+}
+
+/// A turn with a foreground tool call, a background job and a queued message:
+/// not safe and certainly not complete.
+fn append_busy(path: &Path, at: i64) {
+    let events = vec![
+        json!({"type": "session", "id": "test-session", "version": 4}),
+        event(1, at, "turn/start", json!({"turn": 1})),
+        event(2, at, "step/start", json!({"turn": 1, "step": 1})),
+        event(
+            3,
+            at,
+            "agent/inbox/spliced",
+            json!({"target": "next-step", "start": 0, "inserted": [{}]}),
+        ),
+        event(
+            4,
+            at,
+            "tool/call",
+            json!({"turn": 1, "step": 1, "callId": "c1", "name": "pwsh"}),
+        ),
+        event(
+            5,
+            at,
+            "job/registered",
+            json!({"jobId": "j1", "owner": "tool", "kind": "shell"}),
+        ),
+    ];
+    append_frame(path, &events);
+}
+
+/// A safe point inside an unfinished turn: tool result recorded, job settled
+/// and the queued message consumed, but the turn has not ended.
+fn append_safe_point(path: &Path, at: i64) {
+    let events = vec![
+        event(6, at, "job/settled", json!({"jobId": "j1"})),
+        event(
+            7,
+            at,
+            "agent/inbox/spliced",
+            json!({"target": "next-step", "start": 0, "removedCount": 1, "inserted": []}),
+        ),
+        event(
+            8,
+            at,
+            "tool/result",
+            json!({"message": {"toolCallId": "c1"}}),
+        ),
+        event(9, at, "step/end", json!({"turn": 1, "step": 1})),
+    ];
+    append_frame(path, &events);
+}
+
+fn append_turn_end(path: &Path, at: i64) {
+    append_frame(
+        path,
+        &[event(
+            10,
+            at,
+            "turn/end",
+            json!({"turn": 1, "reason": "completed"}),
+        )],
+    );
+}
+
+fn spawn_dvm(env: &Env, args: &[&str]) -> Child {
+    env.command(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dvm")
+}
+
+fn finish(child: Child) -> (ExitStatus, String, String) {
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn assert_still_waiting(child: &mut Child, stderr_so_far: &str) {
+    match child.try_wait().unwrap() {
+        None => {}
+        Some(status) => {
+            panic!("dvm exited early ({status}) instead of waiting; stderr: {stderr_so_far}")
+        }
+    }
+}
+
+#[test]
+fn kill_stops_busy_desktop_tree_and_switches() {
+    let marker = format!("DVM_TEST_MARKER_KILL_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    append_busy(&path, now_ms());
+
+    let out = env.run(&[
+        "use",
+        "work",
+        "--on-busy",
+        "kill",
+        "--timeout",
+        "10",
+        "--poll-ms",
+        "30",
+    ]);
+    assert!(
+        out.status.success(),
+        "use --on-busy kill failed: {}",
+        stderr(&out)
+    );
+    assert!(
+        !fake.is_alive(),
+        "the fake DSH process tree must have been terminated"
+    );
+    env.assert_uses("work");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("已按 kill"), "unexpected output: {text}");
+}
+
+#[test]
+fn safe_waits_for_tool_and_job_then_stops_before_turn_ends() {
+    let marker = format!("DVM_TEST_MARKER_SAFE_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    append_busy(&path, now_ms());
+
+    let mut dvm = spawn_dvm(
+        &env,
+        &[
+            "use",
+            "work",
+            "--on-busy",
+            "safe",
+            "--timeout",
+            "20",
+            "--poll-ms",
+            "30",
+        ],
+    );
+    thread::sleep(Duration::from_millis(500));
+    assert_still_waiting(&mut dvm, "the tool call and job are still in flight");
+    env.assert_uses("default");
+
+    append_safe_point(&path, now_ms());
+    let (status, stdout, stderr) = finish(dvm);
+    assert!(status.success(), "use --on-busy safe failed: {stderr}");
+    assert!(stdout.contains("已在安全点"), "unexpected output: {stdout}");
+    assert!(
+        !fake.is_alive(),
+        "the fake DSH process tree must have been terminated at the safe point"
+    );
+    env.assert_uses("work");
+}
+
+#[test]
+fn wait_does_not_stop_at_safe_point_until_turn_ends() {
+    let marker = format!("DVM_TEST_MARKER_WAIT_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    append_busy(&path, now_ms());
+
+    let mut dvm = spawn_dvm(
+        &env,
+        &[
+            "use",
+            "work",
+            "--on-busy",
+            "wait",
+            "--timeout",
+            "20",
+            "--poll-ms",
+            "30",
+        ],
+    );
+    thread::sleep(Duration::from_millis(400));
+    assert_still_waiting(&mut dvm, "the turn is still open");
+    env.assert_uses("default");
+
+    append_safe_point(&path, now_ms());
+    thread::sleep(Duration::from_millis(600));
+    assert_still_waiting(
+        &mut dvm,
+        "an open turn is a safe point, but not a completed task",
+    );
+    assert!(
+        fake.is_alive(),
+        "wait must not stop the agent just because it reached a safe point"
+    );
+
+    append_turn_end(&path, now_ms());
+    let (status, stdout, stderr) = finish(dvm);
+    assert!(status.success(), "use --on-busy wait failed: {stderr}");
+    assert!(
+        stdout.contains("当前任务已完成"),
+        "unexpected output: {stdout}"
+    );
+    assert!(!fake.is_alive());
+    env.assert_uses("work");
+}
+
+#[test]
+fn idle_desktop_is_stopped_without_prompt_or_policy() {
+    let marker = format!("DVM_TEST_MARKER_IDLE_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    let at = now_ms();
+    append_busy(&path, at);
+    append_safe_point(&path, at);
+    append_turn_end(&path, at);
+
+    let out = env.run(&["use", "work", "--timeout", "10"]);
+    assert!(out.status.success(), "idle use failed: {}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("空闲"), "expected idle auto-stop: {stdout}");
+    assert!(!fake.is_alive());
+    env.assert_uses("work");
+}
+
+#[test]
+fn busy_noninteractive_without_policy_fails_without_switching_or_killing() {
+    let marker = format!("DVM_TEST_MARKER_PROMPT_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    append_busy(&path, now_ms());
+
+    let out = env.run(&["use", "work"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--on-busy"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert!(
+        fake.is_alive(),
+        "choosing nothing must leave Desktop and its work untouched"
+    );
+    env.assert_uses("default");
+}
