@@ -6,6 +6,9 @@ mod process;
 mod store;
 mod util;
 
+#[cfg(not(windows))]
+compile_error!("dvm supports Windows only. Cross-platform development lives on the dev branch.");
+
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,7 +31,7 @@ use crate::util::{display_path, validate_name};
     name = "dvm",
     version,
     about = "DeepSeek Harness Desktop profile 版本切换器",
-    long_about = "dvm 用 NTFS 目录连接（junction，非 Windows 上是目录符号链接）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。"
+    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。"
 )]
 struct Cli {
     #[command(subcommand)]

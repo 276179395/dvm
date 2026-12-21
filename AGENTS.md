@@ -2,12 +2,18 @@
 
 本文件面向在此仓库中工作的编码代理和贡献者。面向用户的安装、命令教程在 [README.md](README.md)；这里记录软件边界、架构、必须保持的不变量和验证方法。**改变行为、命令或限制时，同时更新两份文档。**
 
+## 分支
+
+- `main` 只保留 Windows 实现并面向用户发布，不包含 Unix 代码路径。
+- `dev` 是 Windows / Unix 混合开发分支，保留尚未在 Unix 构建、实测的 `cfg(unix)` 路径。
+- Windows 通用修复应同步到 `dev`；Unix 专用改动只提交到 `dev`，不要合入 `main`。跨平台的说明只放在本文件，非 AGENTS 文档不要提及 Unix 分支。
+
 ## 定位与硬约束
 
 - dvm 是外部的 Rust 命令行工具，对官方 DeepSeek Harness Desktop 的固定 profile 路径做目录链接切换，行为参考 nvm / pyenv：版本库、当前版本链接、切换前处理运行中的进程。
 - 项目以 MIT 许可证发布；修改或分发时保留 `LICENSE` 中的版权与许可声明。
 - 它不修改 DSH 本体，也不是 DSH 官方功能。不要为了这个工具去改动 DSH 安装目录；它只依赖 Desktop 读取 `$DSH_HOME/profiles/desktop` 以及可观察的磁盘日志。
-- **Windows 10/11 x64 + MSVC 是主要且唯一实测过的平台。** `cfg(unix)` 分支保留了 symlink、`SIGSTOP` 等实现，但没有在 Unix 上构建、实测，不要在文档中把它们写成已验证。
+- **仅支持 Windows 10/11 x64 + MSVC。**
 - 用户可见文案和文档以中文为主。CLI 的 `--help`、报错、交互提示是用户界面，改错误文案时保持可操作。
 - 只管理 **Desktop** 的 profile。`dsh --profile web` 或其他 profile 名启动的是别的实例，与本工具无关。
 - **测试绝不能操作真实的 `%USERPROFILE%\.dsh`，也不能结束真实的 DSH Desktop。** 所有会改动文件的测试使用 `tempfile` 提供的临时 `DSH_HOME`；端到端测试用 `DVM_DSH_CMDLINE_MARKER` 启动假 Desktop。对真实安装最多手动运行只读的 `dvm status` 做诊断。尤其本仓库的 agent 常常就运行在待切换的 Desktop 进程树内。
@@ -16,8 +22,8 @@
 ## 默认路径与数据模型
 
 ```text
-$DSH_HOME/                         默认 %USERPROFILE%\.dsh（Unix: $HOME/.dsh）
-  profiles/desktop                 ← DSH 固定读取的入口；受管后是 junction / symlink
+$DSH_HOME/                         默认 %USERPROFILE%\.dsh
+  profiles/desktop                 ← DSH 固定读取的入口；受管后是 junction
   dvm/                             $DVM_HOME，默认在 DSH_HOME 下
     versions/<name>/               版本的真实目录
     lock                           跨进程版本库锁（fs2）
@@ -27,7 +33,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh（Unix: $HOME/.dsh�
 - `DSH_HOME`、`DVM_HOME` 的发现和环境变量覆盖在 `src/paths.rs`；路径统一显示时去掉 Windows `\\?\` 前缀。
 - 不存在版本元数据库：版本就是 `versions` 下的真实目录，状态从文件系统、链接和环境推导。
 - 版本名由 `util::validate_name` 校验：1–80 字符，ASCII 字母或数字开头，仅含 ASCII 字母、数字、`-`、`_`、`.`，不以 `.` 结尾，拒绝 Windows 保留设备名。不要绕过它构造路径。
-- Windows 用 NTFS junction（`junction::create`），无需管理员权限或开发者模式；Unix 用 `std::os::unix::fs::symlink`。
+- Windows 用 NTFS junction（`junction::create`），无需管理员权限或开发者模式。
 
 ## 命令语义
 
@@ -60,7 +66,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh（Unix: $HOME/.dsh�
 1. **识别**：`src/process.rs` 根据 `DVM_DSH_EXE`（或默认安装路径）匹配 Desktop 可执行文件，并用 `dsh-desktop-host` 命令行特征辅助发现进程树。`DVM_DSH_CMDLINE_MARKER` 是测试/开发专用的完全替代识别，不要用于日常。无法识别时会漏掉 Desktop，因此未知安装位置需靠环境变量；不要把猜测改成盲目结束其它进程。
 2. **自己是否在树内**：如果当前 dvm 是 DSH 进程树的后代，切换会先杀掉自己，必须在改动前拒绝。不要删除这个检查。
 3. **决定 busy 策略**：`ensure_desktop_stopped` 只有在 Desktop 未运行，或日志确认没有活动工作且状态明确时才不提问地结束它。有活动工作或状态不确定时，交互终端三选一；非交互必须显式 `--on-busy`，否则返回错误、不杀进程、不改 profile。不能静默 `kill`。
-4. **先冻结再复核**：`safe`/`wait` 的条件满足后，先挂起整个进程树（Windows `NtSuspendProcess`；Unix `SIGSTOP`），重新枚举并读取日志，确认仍满足、仍是刚冻结的那一批 PID，再直接终止整树。不是优雅关闭：`safe` 可能停在回合中间，必须保证后续步骤不再跑。保持 PID 复用防护、部分失败处理；任何提前返回都要恢复误冻结的进程。
+4. **先冻结再复核**：`safe`/`wait` 的条件满足后，先挂起整个进程树（`NtSuspendProcess`），重新枚举并读取日志，确认仍满足、仍是刚冻结的那一批 PID，再直接终止整树。不是优雅关闭：`safe` 可能停在回合中间，必须保证后续步骤不再跑。保持 PID 复用防护、部分失败处理；任何提前返回都要恢复误冻结的进程。
 5. **杀后确认再动链接**：等所有相关 PID 消失，并确认没有新的 Desktop 出现，才替换链接。结束进程之后、真正切换之前，用户仍可能手动启动 Desktop；现有实现检测到新进程会报错放弃。不存在阻止 Desktop 启动的文件系统锁，不要承诺这个窗口是原子的。
 6. **等待的取消与超时**：`--timeout` 只用于 `safe`/`wait`；超时、无 TTY、无效输入或 `Ctrl+C` 都取消且不改 profile。处理 `ctrlc` 注册/恢复的正反路径，不要吞掉恢复错误。`README.md` 中不得把 timeout 写成“已杀之后还能恢复 Desktop”。
 7. `kill` 立即终止整棵 Desktop 进程树；`use` 永远不会自动启动 Desktop。切换完成后应由用户手动重开。
@@ -80,7 +86,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh（Unix: $HOME/.dsh�
 | --- | --- | --- |
 | `src/main.rs` | clap 子命令、交互提示的入口、`status` 输出 | 选项/输出变化同步帮助、`README.md` |
 | `src/paths.rs` | DSH/DVM 路径发现、环境变量、跨进程文件锁 | 不要改变受管路径的默认含义 |
-| `src/link.rs` | 创建/检查/删除 Windows junction（Unix symlink） | 共享违规回归测试、绝不动目标 |
+| `src/link.rs` | 创建/检查/删除 Windows junction | 共享违规回归测试、绝不动目标 |
 | `src/store.rs` | 接管、复制、切换、重命名、删除、回滚 | 链接保留/重定向、回滚清理 |
 | `src/process.rs` | DSH 进程树识别，整树挂起/恢复/终止，PID 复用与部分失败 | 恢复路径、不误杀、树变化重试 |
 | `src/log.rs` | 增量读取 zstd 多 frame / 明文 JSONL，重放事件，计算 safe/wait | 不完整行、未知事件保守处理、多 frame fixture |
@@ -88,7 +94,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh（Unix: $HOME/.dsh�
 | `src/util.rs` | 版本名校验、路径显示、时间 | 名称安全 |
 | `tests/cli_switching.rs` | Windows 端到端测试 | 临时 DSH_HOME、假 Desktop、真实驱动 CLI |
 
-依赖（见 `Cargo.toml` / `Cargo.lock`）：clap 4、ctrlc、fs2、junction、serde_json、sysinfo、zstd/zstd-safe；Unix 额外 libc；dev 用 tempfile。保持依赖精简，升级依赖后跑完整检查。
+依赖（见 `Cargo.toml` / `Cargo.lock`）：clap 4、ctrlc、fs2、junction、serde_json、sysinfo、zstd/zstd-safe；测试用 tempfile。保持依赖精简，升级依赖后跑完整检查。
 
 ## 构建与验证
 
@@ -113,7 +119,7 @@ cargo build --release
 
 - 改 CLI 选项：先改 `main.rs` 的 clap 定义及共享的 `StopOptions`，再改调用链；补一个端到端或单元回归；同步 `README.md` 的命令表和本文件语义表。
 - 改日志事件：在 `log.rs` 的事件重放与 `describe_work` 中同时处理，更新多 frame/不完整/未知事件的单测和 E2E fixture。不要用全局“看到 turn 结束就是空闲”的快路径替代保守状态机。
-- 改进程处理：保留冻结后复核、禁止杀自己、等待 PID 消失、PID 复用保护。相关 Windows API 行为难以在 Unix 上测试，不能因 clippy/编译通过就认为安全。
+- 改进程处理：保留冻结后复核、禁止杀自己、等待 PID 消失、PID 复用保护。进程挂起/终止使用 Windows API（`NtSuspendProcess`、`TerminateProcess`），必须用假 Desktop 的端到端测试验证，不能因 clippy/编译通过就认为安全。
 - 改链接/切换：保留临时链接、失败回滚、新 Desktop 检测；绝不对可能是链接的路径递归删除。写一个假的切换失败测试比口头保证可靠。
 - `src/store.rs`、`src/log.rs` 中有较多过程测试辅助代码，注意生产逻辑与测试用辅助不要互相破坏。
 - 文档分工：`README.md` 是用户教程（二进制安装与 PATH、`init` → `create` → `use` 流程、三种 busy 模式、常见问题、还原、Rust 构建）；`AGENTS.md` 是这份工程约束。不要把本文件的不变量全量灌回 README，也不要把用户教程删成只有模块表。

@@ -386,25 +386,12 @@ impl Drop for FrozenTree {
 }
 
 fn default_install_exe() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let local = env::var_os("LOCALAPPDATA")?;
-        let p = PathBuf::from(local)
-            .join("Programs")
-            .join("DeepSeek Harness")
-            .join("DeepSeek Harness.exe");
-        Some(p)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Some(PathBuf::from(
-            "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
-        ))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        None
-    }
+    let local = env::var_os("LOCALAPPDATA")?;
+    let p = PathBuf::from(local)
+        .join("Programs")
+        .join("DeepSeek Harness")
+        .join("DeepSeek Harness.exe");
+    Some(p)
 }
 
 fn normalize_path(s: &str) -> String {
@@ -412,16 +399,9 @@ fn normalize_path(s: &str) -> String {
         .strip_prefix(r"\\?\UNC\")
         .map(|r| format!(r"\\{r}"))
         .unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(s).to_string());
-    #[cfg(windows)]
-    {
-        s.to_ascii_lowercase()
-            .trim_end_matches(['\\', '/'])
-            .to_string()
-    }
-    #[cfg(not(windows))]
-    {
-        s.trim_end_matches('/').to_string()
-    }
+    s.to_ascii_lowercase()
+        .trim_end_matches(['\\', '/'])
+        .to_string()
 }
 
 fn is_desktop_host_cmd(cmd: &[String]) -> bool {
@@ -434,18 +414,10 @@ fn is_desktop_host_cmd(cmd: &[String]) -> bool {
 }
 
 fn is_no_such_process(e: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        // ERROR_INVALID_PARAMETER when the pid vanished; ERROR_NOT_FOUND in some wrappers.
-        matches!(e.raw_os_error(), Some(87) | Some(1168) | Some(3))
-    }
-    #[cfg(not(windows))]
-    {
-        e.raw_os_error() == Some(3) // ESRCH
-    }
+    // ERROR_INVALID_PARAMETER when the pid vanished; ERROR_NOT_FOUND in some wrappers.
+    matches!(e.raw_os_error(), Some(87) | Some(1168) | Some(3))
 }
 
-#[cfg(windows)]
 mod os {
     use super::*;
     use std::ptr;
@@ -522,35 +494,6 @@ mod os {
     #[allow(dead_code)]
     fn _unused() {
         let _ = ptr::null_mut::<c_void>();
-    }
-}
-
-#[cfg(unix)]
-mod os {
-    use super::*;
-    pub fn suspend(pid: u32) -> io::Result<()> {
-        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    pub fn resume(pid: u32) -> io::Result<()> {
-        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-    pub fn terminate(pid: u32) -> io::Result<()> {
-        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
     }
 }
 

@@ -566,14 +566,8 @@ fn walk(
     Ok(())
 }
 
-#[cfg(windows)]
 fn create_file_link(target: &Path, link: &Path) -> io::Result<()> {
     std::os::windows::fs::symlink_file(target, link)
-}
-
-#[cfg(not(windows))]
-fn create_file_link(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
 }
 
 #[allow(dead_code)]

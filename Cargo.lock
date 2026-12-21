@@ -168,7 +168,6 @@ dependencies = [
  "ctrlc",
  "fs2",
  "junction",
- "libc",
  "serde_json",
  "sysinfo",
  "tempfile",
