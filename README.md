@@ -1,10 +1,10 @@
-# dvm 使用教程
+# 使用教程
 
 `dvm` 用来给官方 DeepSeek Harness Desktop 切换 **profile**。一个 profile 保存一套 Desktop 插件、设置和 patch。dvm 把真实的 profile 目录收进自己的版本库，再让固定路径 `$DSH_HOME/profiles/desktop` 指向版本库中的某一个版本；切换版本时，只更换这个目录链接。
 
 它的用法类似 nvm / pyenv：安装多个版本，选一个作为当前版本。区别是 dvm 管理的是 Desktop profile 目录，不负责安装或升级 DSH 本体。dvm 不是 DSH 官方组件，不修改 DSH 程序。
 
-> 目前以 **Windows 10/11 x64** 为主要支持平台，使用 NTFS junction，不需要管理员权限或开发者模式。Unix 分支保留了代码，但尚未验证。
+> 目前仅支持 **Windows 10/11 x64**，使用 NTFS junction，不需要管理员权限或开发者模式。
 
 ## 1. 用现成的 dvm.exe
 
@@ -13,7 +13,7 @@
 你需要：
 
 - 已安装并至少启动过一次官方 DSH Desktop，这样 profile 目录已经存在。
-- 从 [GitHub Releases](https://github.com/276179395/dvm/releases/latest) 下载的 `dvm.exe`；也可以按[第 6 节](#6-用-rust-从源码构建)自行构建。`target\` 是构建产物目录，已被 `.gitignore` 忽略，不会提交到 GitHub。
+- 从 [GitHub Releases](https://github.com/276179395/dvm/releases/latest) 下载的 `dvm.exe`；也可以按[第 6 节](#6-用-rust-从源码构建)自行构建。
 - 一个**独立于 DSH Desktop 的终端**，例如 Windows Terminal、PowerShell 或 cmd。不要在 DSH 自己的终端或工具里运行切换命令：dvm 会先结束整个 DSH 进程树，如果在树内运行就会先杀掉自己，因此它会直接拒绝。
 
 以下示例假设 `dvm` 已经可以直接调用。如果还没有加入 `PATH`，请把 `dvm` 换成实际的 `dvm.exe` 路径。例如从 Release 下载后放到 `C:\path\to\dvm`，就在该目录中运行：
@@ -24,7 +24,7 @@ cd C:\path\to\dvm
 .\dvm.exe status
 ```
 
-如果希望以后直接输入 `dvm`，可以把 `dvm.exe` 放到 `%USERPROFILE%\bin` 并把这个目录加入用户 `PATH`。下面把 `dvm` 换成实际路径：Release 下载的 `dvm.exe`，或从源码构建的 `target\release\dvm.exe`。这段只需执行一次，然后打开新终端：
+如果希望以后直接输入 `dvm`，可以把 `dvm.exe` 放到 `%USERPROFILE%\bin` 并把这个目录加入用户环境变量。下面把 `dvm` 换成实际路径：Release 下载的 `dvm.exe`，或从源码构建的 `target\release\dvm.exe`。这段只需执行一次，然后打开新终端：
 
 ```powershell
 $dvm = 'C:\path\to\dvm.exe'
@@ -237,16 +237,6 @@ cd dvm
 ```
 
 ### 6.1 工具链
-
-1. 安装 [Rust](https://rustup.rs)。在 Windows 上使用 rustup 默认的 `stable-x86_64-pc-windows-msvc` 工具链。
-2. 安装 Visual Studio Build Tools 2022（或相应的 Build Tools），勾选 **“使用 C++ 的桌面开发”**，包含 MSVC 编译器、链接器和 Windows SDK。只装 rustup 而缺链接器时，cargo 会在链接阶段报错。
-3. 打开新的 PowerShell 验证：
-
-```powershell
-rustc --version
-cargo --version
-rustup show active-toolchain
-```
 
 项目使用 Rust 2024 edition，请使用 **Rust 1.88 或更新版本**；当前版本在 rustc 1.100.0、stable MSVC 上完成过验证。首次构建需要联网下载 crate 并编译依赖。
 
