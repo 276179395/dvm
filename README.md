@@ -13,23 +13,24 @@
 你需要：
 
 - 已安装并至少启动过一次官方 DSH Desktop，这样 profile 目录已经存在。
-- 仓库构建好的 `target\release\dvm.exe`，或发布包里提供的 `dvm.exe`。
+- 从 [GitHub Releases](https://github.com/276179395/dvm/releases/latest) 下载的 `dvm.exe`；也可以按[第 6 节](#6-用-rust-从源码构建)自行构建。`target\` 是构建产物目录，已被 `.gitignore` 忽略，不会提交到 GitHub。
 - 一个**独立于 DSH Desktop 的终端**，例如 Windows Terminal、PowerShell 或 cmd。不要在 DSH 自己的终端或工具里运行切换命令：dvm 会先结束整个 DSH 进程树，如果在树内运行就会先杀掉自己，因此它会直接拒绝。
 
-以下示例假设 `dvm` 已经可以直接调用。如果还没有加入 `PATH`，在仓库目录中把 `dvm` 换成 `.\target\release\dvm.exe` 即可：
+以下示例假设 `dvm` 已经可以直接调用。如果还没有加入 `PATH`，请把 `dvm` 换成实际的 `dvm.exe` 路径。例如从 Release 下载后放到 `C:\path\to\dvm`，就在该目录中运行：
 
 ```powershell
 cd C:\path\to\dvm
-.\target\release\dvm.exe --version
-.\target\release\dvm.exe status
+.\dvm.exe --version
+.\dvm.exe status
 ```
 
-如果希望以后直接输入 `dvm`，可以把 exe 放到 `%USERPROFILE%\bin` 并把这个目录加入用户 `PATH`（只需执行一次，然后打开新终端）：
+如果希望以后直接输入 `dvm`，可以把 `dvm.exe` 放到 `%USERPROFILE%\bin` 并把这个目录加入用户 `PATH`。下面把 `dvm` 换成实际路径：Release 下载的 `dvm.exe`，或从源码构建的 `target\release\dvm.exe`。这段只需执行一次，然后打开新终端：
 
 ```powershell
+$dvm = 'C:\path\to\dvm.exe'
 $dvmDir = Join-Path $env:USERPROFILE 'bin'
 New-Item -ItemType Directory -Force -Path $dvmDir | Out-Null
-Copy-Item .\target\release\dvm.exe (Join-Path $dvmDir 'dvm.exe') -Force
+Copy-Item $dvm (Join-Path $dvmDir 'dvm.exe') -Force
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -notcontains $dvmDir) {
