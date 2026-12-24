@@ -54,7 +54,9 @@ dvm init default
 - 只能包含 ASCII 字母、数字、`-`、`_`、`.`；
 - 不能以 `.` 结尾，也不能是 `CON`、`NUL`、`COM1` 这类 Windows 保留名。
 
-如果运行 `init` 时 Desktop 还开着，dvm 会先检查任务状态；空闲或状态明确时会直接结束 Desktop，有活动任务或无法确认时会让你选择处理方式（见[Desktop 正在运行怎么办](#3-desktop-正在运行怎么办)）。完成后重新打开 Desktop，应该仍是原来的环境。
+版本名按 Windows 默认规则忽略 ASCII 大小写。例如当前为 `work` 时，`use WORK` 无需切换，`remove WORK` 和 `rename WORK other` 都会被拒绝。
+
+如果运行 `init` 时 Desktop 还开着，dvm 会先检查任务状态；日志确认空闲且状态明确时会直接结束 Desktop，有活动任务或无法确认时会让你选择处理方式（见[Desktop 正在运行怎么办](#3-desktop-正在运行怎么办)）。完成后重新打开 Desktop，应该仍是原来的环境。
 
 ```powershell
 dvm list       # 应看到 * default
@@ -75,7 +77,7 @@ dvm use work
 
 如果当时还开着 Desktop，`create`（来源是当前活动版本时）和 `use` 会按下一节的规则先结束它；切换本身**不会自动启动** Desktop，完成后请手动重新打开。
 
-`work` 是一份独立副本。重新打开 Desktop 后，在这个 profile 中安装的插件、设置的 patch 只写入 `work`，不会写回 `default`。dvm 复制 profile 时会保留 `node_modules` 中的目录链接，并把指向源版本内部的链接改到副本内的对应位置；因此请用 `dvm create` 克隆，不要用普通文件复制代替。
+`work` 有自己的 profile 目录。用 `dvm create` 克隆时，`node_modules` 中的目录链接会保留，指向源目录内部的链接会改指副本中的对应位置。接管和重命名时，dvm 也会更新指向原目录内部的绝对链接。外部目录链接仍指向原目标，两个版本可能共享这些目录。
 
 确认新版本可用后再切回去：
 
@@ -94,7 +96,7 @@ dvm use default
 | `dvm list` / `dvm ls` | 列出所有版本，`*` 标出当前版本；未接管的真实目录、悬空或未知链接也会显示。 |
 | `dvm current` / `dvm cur` | 输出当前版本名。 |
 | `dvm status` / `dvm st` | 只读检查路径、Desktop 进程树和工作状态，不结束任何进程。 |
-| `dvm rename <旧名> <新名>` | 重命名未激活的版本。 |
+| `dvm rename <旧名> <新名>` | 重命名未激活的版本，并更新版本内部的绝对链接。 |
 | `dvm remove <名字>` / `dvm rm <名字>` | 删除未激活的版本目录。会要求确认；非交互场景要加 `--yes`。删除不可恢复。 |
 
 所有命令都可以加 `--help` 查看内置帮助，例如 `dvm use --help`。
@@ -115,7 +117,7 @@ dvm use default
   sessions\                 由 DSH 写入；dvm 只读取它来判断任务状态
 ```
 
-- `init`、`use`、`create` 会通过目录链接切换，所以 Desktop 的固定入口始终是 `profiles\desktop`。
+- `init` 建立入口链接，`use` 更换链接，`create` 只复制新版本，不改变当前入口。
 - `rename`、`remove` 不允许作用于当前激活的版本。想删除 `work`，先 `dvm use default` 或另一个版本。
 - 切换后已经在内存中的旧 Desktop 进程不会热更新；所有模式最后都会结束它，请等 dvm 完成后再重新打开 Desktop。
 
@@ -136,9 +138,9 @@ dvm use default
 | `safe` | 等到安全点：没有在途工具调用、运行中的后台作业、排队消息，并且日志状态能确定 | 可能在一次工具调用完成后、模型还在继续生成时结束。它**不是**事务性 checkpoint：回合可能没有结束，之后的内存中进度会丢；已经落盘的文件和工具结果仍在。 |
 | `wait` | 等到当前所有回合、步骤、工具调用、后台作业和排队消息都完成，且日志状态能确定 | 最不容易打断任务，但可能要等很久；期间又发新消息会延长等待。 |
 
-三种选择最后都会结束当前 Desktop 并切换链接；**切换后要重新打开 Desktop**。
+三种选择都用于停止 Desktop。停止后，dvm 继续执行你请求的命令，`create` 不切换链接。**操作完成后请手动重新打开 Desktop。**
 
-交互提示接受 `1`/`2`/`3` 或 `kill`/`safe`/`wait`。非交互使用时：
+交互提示接受 `1`/`2`/`3` 或 `kill`/`safe`/`wait`。输入无效或直接回车会取消操作。非交互使用时：
 
 ```powershell
 dvm use work --on-busy kill
@@ -150,7 +152,7 @@ dvm use work --on-busy wait --timeout 1800
 dvm init default --on-busy wait --timeout 600
 ```
 
-- `--timeout <秒>` 只对 `safe`/`wait` 生效。等待超时会取消并退出，Desktop 保持运行，profile 不变。
+- `--timeout <秒>` 只对 `safe`/`wait` 生效。等待到期后，dvm 不会开始终止进程或改动 profile。如果已经挂起进程，会先尝试恢复。终止请求发出后的退出确认不计入等待超时。
 - `--poll-ms <毫秒>` 调整状态轮询间隔，默认 50，允许 20–5000。
 - 等待时终端会打印状态。要取消请按 `Ctrl+C`；不要直接关闭终端或强杀 dvm 进程。取消后 profile 不变。
 
@@ -158,7 +160,7 @@ dvm init default --on-busy wait --timeout 600
 
 dvm 是外挂工具，只能重放 DSH 写入 `$DSH_HOME/sessions` 的日志，没有 DSH 提供的暂停或 checkpoint 接口，所以 safe / wait 都是**保守的启发式判定**：
 
-- 日志中的未知事件、损坏或读不完整的最后一行不会被忽略；状态无法确定时，safe / wait 会继续等，直到恢复、超时或你取消。
+- 日志中的未知事件、损坏或读不完整的最后一行会阻止自动停止。工具调用缺少结果时，步骤或回合结束也不会把它算作已完成。等待期间，已知有活动或状态不明的日志突然消失或被清空，也会阻止 `safe` / `wait`，直到日志恢复、超时或你取消。
 - dvm 无法看到工具启动的、完全独立于 DSH 日志之外的后台进程。这类后台写入无法纳入 safe / wait 判定。
 - DSH 升级改动日志格式时，dvm 可能变得更保守，需要更新版本才能识别新事件。
 - dvm 工作时请不要再启动 Desktop。结束旧进程后、替换链接前，dvm 会再检查一次；如果发现新的 Desktop 就放弃切换并报错。
@@ -201,6 +203,14 @@ dvm status
 
 确认程序位置，并设置 `DVM_DSH_EXE`。自定义安装路径、便携版或测试版尤其需要。改完后重新打开终端再运行 `dvm status`。
 
+**检测到多个独立的 Desktop 进程树，或进程身份发生变化。**
+
+dvm 无法确认这些进程树各自使用哪份日志。即使指定 `--on-busy kill`，也会拒绝同时结束多个独立实例。请先保存任务并手动退出多余的 Desktop，再运行 `dvm status` 核对路径和进程。若等待期间 Desktop 重启或进程身份无法确认，请检查状态后重试。
+
+**停止或切换中途失败。**
+
+如果只有部分进程成功终止，dvm 会尝试恢复剩余的挂起进程。请先检查 Desktop 状态，必要时完全退出后重新打开。如果替换链接失败，dvm 会尝试恢复原链接。恢复失败时请保留报错中的备份，先用 `dvm list` 和 `dvm status` 确认入口及版本目录。
+
 **`safe` / `wait` 一直不满足，或等得比预想久。**
 
 任务可能在等审批、还有排队消息，或遇到了无法确定的日志。看 `dvm status` 输出的状态；用 `--timeout` 限定等待，或按 `Ctrl+C` 取消后用 `--on-busy kill` / `safe` 重试。超时或取消不会动 profile。
@@ -215,7 +225,9 @@ dvm status
 
 ### 还原为普通目录（卸载 dvm）
 
-dvm 没有常驻服务，也不写注册表。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。以下示例假设使用默认路径，且要还原的是 `default`：
+dvm 没有常驻服务，也不写注册表。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。**请先检查版本内部是否有指向该版本目录的绝对链接。** 手动移动目录会使这些链接失效。若有此类链接，请先备份并记录其目标，移动后改指新位置，确认插件可用前保留备份。若希望直接保留链接和版本目录，可以只移除 `dvm.exe`。
+
+以下示例假设使用默认路径，要还原的是 `default`，且已确认没有需要调整的内部绝对链接。
 
 ```powershell
 # 只删除 junction 本身；不要对链接执行 Remove-Item -Recurse
@@ -239,7 +251,7 @@ cd dvm
 
 ### 6.1 工具链
 
-项目使用 Rust 2024 edition，请使用 **Rust 1.88 或更新版本**；当前版本在 rustc 1.100.0、stable MSVC 上完成过验证。首次构建需要联网下载 crate 并编译依赖。
+项目使用 Rust 2024 edition，请使用 **Rust 1.95 或更新版本**，并安装 MSVC Build Tools 的 C++ 工具链和 Windows SDK。首次构建需要联网下载 crate 并编译依赖。
 
 ### 6.2 构建和运行
 

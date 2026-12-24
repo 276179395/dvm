@@ -186,7 +186,8 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     interrupt.check()?;
     let outcome = adopt_current(paths, name, || {
         interrupt.check()?;
-        ensure_desktop_not_restarted()
+        ensure_desktop_not_restarted()?;
+        interrupt.check()
     })?;
     if outcome.moved {
         println!(
@@ -220,7 +221,7 @@ fn preflight_use(paths: &Paths, name: &str) -> Result<bool, String> {
         });
     }
     match current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))? {
-        CurrentProfile::Managed(active) if active == name => return Ok(true),
+        current if current.is_active(name) => return Ok(true),
         CurrentProfile::UnmanagedDir => {
             return Err("desktop profile 仍是未被管理的真实目录；请先运行 dvm init [名字]".into());
         }
@@ -247,7 +248,8 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     interrupt.check()?;
     let outcome = switch_to(paths, name, || {
         interrupt.check()?;
-        ensure_desktop_not_restarted()
+        ensure_desktop_not_restarted()?;
+        interrupt.check()
     })?;
     println!(
         "已将 desktop profile 从“{}”切换到“{name}”。",
@@ -326,7 +328,7 @@ fn cmd_create(
         if source_is_active {
             ensure_desktop_not_restarted()?;
         }
-        Ok(())
+        interrupt.check()
     })?;
     println!(
         "已创建版本 '{name}'：{} 个文件, {} 个目录, {} 个目录链接。",
@@ -346,7 +348,7 @@ fn cmd_list(paths: &Paths) -> Result<(), String> {
         println!("还没有任何版本。运行 dvm init [名字] 接管当前 desktop profile。");
     } else {
         for name in &versions {
-            let current = active == CurrentProfile::Managed(name.clone());
+            let current = active.is_active(name);
             println!("{} {name}", if current { "*" } else { " " });
         }
     }
@@ -370,19 +372,19 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
     let versions = list_versions(paths).unwrap_or_default();
     println!("当前版本：{}", current.describe());
     println!("版本库版本数：{}", versions.len());
-    if let CurrentProfile::Managed(active) = &current {
-        if let LinkState::DirLink(target) = inspect(&paths.profile).map_err(|e| e.to_string())? {
-            println!(
-                "链接目标：{}",
-                display_path(&path_from_link(&paths.profile, &target))
-            );
-        }
-        let _ = active;
+    if matches!(current, CurrentProfile::Managed(_))
+        && let LinkState::DirLink(target) = inspect(&paths.profile).map_err(|e| e.to_string())?
+    {
+        println!(
+            "链接目标：{}",
+            display_path(&path_from_link(&paths.profile, &target))
+        );
     }
 
-    let mut finder = DshFinder::new().map_err(|e| format!("无法枚举进程: {e}"))?;
-    let snap = finder.scan();
+    let finder = DshFinder::new();
     println!();
+    println!("进程识别方式：{}", finder.mode_description());
+    let snap = finder.scan()?;
     if !snap.is_running() {
         println!("DSH Desktop：未检测到运行中的进程。");
         return Ok(());
@@ -392,7 +394,9 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         snap.describe_roots(),
         snap.family.len()
     );
-    println!("进程识别方式：{}", finder.mode_description());
+    if snap.roots.len() > 1 {
+        println!("注意：检测到多个独立的 Desktop 进程树，停止操作将被拒绝。");
+    }
     if finder.is_inside_dsh(&snap) {
         println!(
             "注意：当前 dvm 自身就在这个 DSH 进程树内；dvm use/create 会拒绝在这里结束 Desktop。"
@@ -475,6 +479,7 @@ fn cmd_rename(paths: &Paths, old: &str, new: &str) -> Result<(), String> {
     validate_name(old)?;
     validate_name(new)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
+    let _interrupt = InterruptGuard::arm()?;
     rename_version(paths, old, new)?;
     println!("已将版本 '{old}' 重命名为 '{new}'。");
     Ok(())
@@ -485,8 +490,9 @@ fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
     if !version_exists(paths, name) {
         return Err(format!("版本 '{name}' 不存在"));
     }
-    if let CurrentProfile::Managed(active) = current_profile(paths).map_err(|e| e.to_string())?
-        && active == name
+    if current_profile(paths)
+        .map_err(|e| e.to_string())?
+        .is_active(name)
     {
         return Err(format!("版本 '{name}' 正在使用中；请先切换到其他版本"));
     }

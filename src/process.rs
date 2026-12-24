@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
-use crate::util::{display_path, now_ms};
+use crate::util::display_path;
 
 #[derive(Debug, Clone)]
 pub struct ProcInfo {
@@ -22,7 +22,7 @@ pub struct ProcInfo {
     pub exe: Option<PathBuf>,
     pub cmd: Vec<String>,
     pub cmdline: String,
-    pub started_epoch_ms: u64,
+    pub creation_time: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,11 +40,30 @@ impl DshSnapshot {
         self.family.iter().any(|p| p.pid == pid)
     }
 
-    /// Timestamp just before the oldest host process started.
+    pub fn validate_for_stop(&self, initial: &Self) -> Result<(), String> {
+        if self.contains(std::process::id()) {
+            return Err("dvm 自己位于 Desktop 进程树内，请在独立终端运行。".into());
+        }
+        if self.roots.len() > 1 {
+            return Err("检测到多个独立的 Desktop 进程树，无法确认各自使用的 DSH_HOME。请先手动退出多余实例。".into());
+        }
+        if self.is_running()
+            && !self
+                .roots
+                .iter()
+                .map(ProcInfo::identity)
+                .eq(initial.roots.iter().map(ProcInfo::identity))
+        {
+            return Err("等待期间 Desktop 主进程已更换，未继续操作，请重试。".into());
+        }
+        Ok(())
+    }
+
+    /// Convert Windows FILETIME ticks to Unix milliseconds.
     pub fn cutoff_ms(&self) -> i64 {
         self.roots
             .iter()
-            .map(|p| p.started_epoch_ms)
+            .map(|p| p.creation_time.saturating_sub(116_444_736_000_000_000) / 10_000)
             .min()
             .unwrap_or(0) as i64
     }
@@ -58,23 +77,34 @@ impl DshSnapshot {
     }
 }
 
+impl ProcInfo {
+    fn identity(&self) -> FrozenProc {
+        FrozenProc {
+            pid: self.pid,
+            creation_time: self.creation_time,
+        }
+    }
+}
+
 enum Mode {
     Marker(String),
     Install(Option<PathBuf>),
 }
 
 pub struct DshFinder {
-    system: System,
     mode: Mode,
 }
 
 impl DshFinder {
-    pub fn new() -> io::Result<Self> {
-        let kind = ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always);
-        let system = System::new_with_specifics(RefreshKind::nothing().with_processes(kind))
-            .map_err(|e| io::Error::other(e.to_string()))?;
+    #[cfg(all(test, windows))]
+    pub fn for_test(marker: String) -> Self {
+        assert!(!marker.is_empty());
+        Self {
+            mode: Mode::Marker(marker),
+        }
+    }
+
+    pub fn new() -> Self {
         let mode = match env::var("DVM_DSH_CMDLINE_MARKER")
             .ok()
             .filter(|s| !s.is_empty())
@@ -88,7 +118,7 @@ impl DshFinder {
                 Mode::Install(exe)
             }
         };
-        Ok(Self { system, mode })
+        Self { mode }
     }
 
     pub fn mode_description(&self) -> String {
@@ -101,17 +131,20 @@ impl DshFinder {
         }
     }
 
-    fn refresh(&mut self) {
+    fn procs() -> Result<Vec<ProcInfo>, String> {
+        // A fresh enumeration avoids carrying cached metadata across PID reuse.
         let kind = ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
             .with_exe(UpdateKind::Always);
-        self.system
-            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-    }
-
-    fn procs(&self) -> Vec<ProcInfo> {
-        let now = now_ms().max(0) as u64;
-        self.system
+        let system = System::new_with_specifics(RefreshKind::nothing().with_processes(kind))
+            .map_err(|e| format!("无法枚举进程: {e}"))?;
+        if system
+            .process(sysinfo::Pid::from_u32(std::process::id()))
+            .is_none()
+        {
+            return Err("进程列表不完整，无法确认 Desktop 状态。".into());
+        }
+        Ok(system
             .processes()
             .iter()
             .map(|(pid, p)| {
@@ -127,15 +160,15 @@ impl DshFinder {
                     exe: p.exe().map(Path::to_path_buf),
                     cmdline: cmd.join(" "),
                     cmd,
-                    started_epoch_ms: now.saturating_sub(p.run_time().saturating_mul(1000)),
+                    creation_time: 0,
                 }
             })
-            .collect()
+            .collect())
     }
 
-    pub fn scan(&mut self) -> DshSnapshot {
-        self.refresh();
-        let all = self.procs();
+    pub fn scan(&self) -> Result<DshSnapshot, String> {
+        let before = os::now_filetime();
+        let all = Self::procs()?;
         let by_pid: HashMap<u32, &ProcInfo> = all.iter().map(|p| (p.pid, p)).collect();
         let mut root_ids: HashSet<u32> = HashSet::new();
 
@@ -211,14 +244,6 @@ impl DshFinder {
                 children.entry(ppid).or_default().push(p.pid);
             }
         }
-        // Keep only the first occurrence of every root; root_ids is a set.
-        let mut roots: Vec<ProcInfo> = all
-            .iter()
-            .filter(|p| root_ids.contains(&p.pid))
-            .cloned()
-            .collect();
-        roots.sort_by_key(|p| p.pid);
-
         let mut family_ids: HashSet<u32> = root_ids.clone();
         let mut queue: VecDeque<u32> = root_ids.iter().copied().collect();
         while let Some(pid) = queue.pop_front() {
@@ -234,8 +259,14 @@ impl DshFinder {
             .into_iter()
             .filter(|p| family_ids.contains(&p.pid))
             .collect();
-        family.sort_by_key(|p| p.pid);
-        DshSnapshot { roots, family }
+        // Reject a PID reused between enumeration and opening its handle.
+        for proc in &mut family {
+            proc.creation_time = os::process_creation_time(proc.pid)
+                .map_err(|e| format!("无法确认进程 {} 的身份: {e}", proc.pid))?
+                .filter(|&time| time != 0 && time <= before)
+                .ok_or_else(|| format!("枚举期间进程 {} 已退出或更换，请重试", proc.pid))?;
+        }
+        snapshot_from_family(family, &root_ids)
     }
 
     pub fn current_pid(&self) -> u32 {
@@ -248,87 +279,34 @@ impl DshFinder {
         snap.contains(self.current_pid())
     }
 
-    /// Suspend the whole current tree. Returns `None` if there is no tree.
-    pub fn freeze_current(&mut self) -> Result<Option<FrozenTree>, String> {
-        let mut suspended: Vec<FrozenProc> = Vec::new();
-
-        for _attempt in 0..64 {
-            let snap = self.scan();
-            if snap.family.is_empty() {
-                if suspended.is_empty() {
+    /// Freeze exactly the identities just inspected. Retry a changing tree
+    /// only after all processes suspended in this attempt have been resumed.
+    pub fn freeze_current(&self, snap: &DshSnapshot) -> Result<Option<FrozenTree>, String> {
+        snap.validate_for_stop(snap)?;
+        let mut tree = FrozenTree {
+            procs: Vec::new(),
+            disarmed: false,
+        };
+        let mut ordered: Vec<_> = snap.family.iter().collect();
+        ordered.sort_by_key(|p| !snap.roots.iter().any(|r| r.pid == p.pid));
+        for p in ordered {
+            match os::suspend_process(p.pid, Some(p.creation_time)) {
+                Ok(Some(_)) => tree.procs.push(p.identity()),
+                Ok(None) => {
+                    tree.resume()?;
                     return Ok(None);
                 }
-                // The tree disappeared while we were freezing it. Some
-                // suspended helper processes may still be alive outside the
-                // detected tree, so resume them before reporting no tree.
-                if let Err(e) = resume_frozen(&suspended) {
-                    return Err(format!(
-                        "DSH 进程树在冻结过程中消失，且恢复已挂起进程失败: {e}"
-                    ));
+                Err(e) => {
+                    let detail = format!("无法挂起 DSH 进程 {}（{}）: {e}", p.pid, p.name);
+                    return Err(tree.abort(&detail));
                 }
-                return Ok(None);
-            }
-            let mut added = false;
-            // Root first: once it is stopped it cannot spawn new children.
-            let mut ordered: Vec<&ProcInfo> = snap.family.iter().collect();
-            ordered.sort_by_key(|p| !snap.roots.iter().any(|r| r.pid == p.pid));
-            for p in ordered {
-                if is_frozen_identity(&suspended, p.pid) {
-                    continue;
-                }
-                match os::suspend_process(p.pid, None) {
-                    Ok(Some(creation_time)) => {
-                        suspended.push(FrozenProc {
-                            pid: p.pid,
-                            creation_time,
-                        });
-                        added = true;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let resume = resume_frozen(&suspended);
-                        let base = format!("无法挂起 DSH 进程 {}（{}）: {e}", p.pid, p.name);
-                        return Err(match resume {
-                            Ok(()) => format!("{base}；此前已挂起的进程已恢复"),
-                            Err(re) => format!("{base}；此前已挂起进程恢复失败: {re}"),
-                        });
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(20));
-            let after = self.scan();
-            if after.family.is_empty() {
-                if suspended.is_empty() {
-                    return Ok(None);
-                }
-                if let Err(e) = resume_frozen(&suspended) {
-                    return Err(format!(
-                        "DSH 进程树在冻结过程中消失，且恢复已挂起进程失败: {e}"
-                    ));
-                }
-                return Ok(None);
-            }
-            let all_suspended = after
-                .family
-                .iter()
-                .all(|p| is_frozen_identity(&suspended, p.pid));
-            if all_suspended && !added {
-                suspended.sort_by_key(|p| p.pid);
-                return Ok(Some(FrozenTree {
-                    procs: suspended,
-                    disarmed: false,
-                }));
             }
         }
-        match resume_frozen(&suspended) {
-            Ok(()) => Err("DSH 进程树持续变化，无法将其作为整体冻结".into()),
-            Err(e) => Err(format!(
-                "DSH 进程树持续变化，无法将其作为整体冻结；恢复已挂起进程失败: {e}"
-            )),
-        }
+        tree.procs.sort_by_key(|p| p.pid);
+        Ok(Some(tree))
     }
 
-    pub fn wait_tree_gone(&mut self, tree: &FrozenTree, timeout: Duration) -> bool {
+    pub fn wait_tree_gone(&self, tree: &FrozenTree, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             if tree.all_gone() {
@@ -342,7 +320,32 @@ impl DshFinder {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+fn snapshot_from_family(
+    mut family: Vec<ProcInfo>,
+    root_ids: &HashSet<u32>,
+) -> Result<DshSnapshot, String> {
+    family.sort_by_key(|p| p.pid);
+    let times: HashMap<_, _> = family.iter().map(|p| (p.pid, p.creation_time)).collect();
+    let mut roots = Vec::new();
+    for p in &family {
+        if let Some(parent) = p.ppid.and_then(|pid| times.get(&pid)) {
+            if *parent > p.creation_time {
+                return Err(format!(
+                    "进程 {} 的父进程身份不可信，可能发生 PID 复用，请重试",
+                    p.pid
+                ));
+            }
+        } else if root_ids.contains(&p.pid) {
+            roots.push(p.clone());
+        }
+    }
+    if !family.is_empty() && roots.is_empty() {
+        return Err("无法确定 Desktop 进程树的根进程，请重试".into());
+    }
+    Ok(DshSnapshot { roots, family })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrozenProc {
     pid: u32,
     creation_time: u64,
@@ -364,24 +367,26 @@ impl FrozenTree {
     }
 
     pub fn covers(&self, snap: &DshSnapshot) -> bool {
-        snap.family.iter().all(|p| {
-            let Ok(Some(actual)) = os::process_creation_time(p.pid) else {
-                return false;
-            };
-            self.procs
-                .iter()
-                .any(|frozen| frozen.pid == p.pid && frozen.creation_time == actual)
-        })
+        self.procs
+            .iter()
+            .copied()
+            .eq(snap.family.iter().map(ProcInfo::identity))
+    }
+
+    pub fn abort(&mut self, reason: &str) -> String {
+        match self.resume() {
+            Ok(()) => reason.to_owned(),
+            Err(e) => format!("{reason}；{e}"),
+        }
     }
 
     pub fn resume(&mut self) -> Result<(), String> {
-        resume_frozen(&self.procs).map_err(|e| format!("恢复 DSH 进程失败: {e}"))?;
+        resume_frozen(&mut self.procs).map_err(|e| format!("恢复 DSH 进程失败: {e}"))?;
         self.disarmed = true;
         Ok(())
     }
 
-    /// Terminate every suspended process. The returned count is the number of
-    /// successful kill calls; callers still wait until the PIDs disappear.
+    /// Keep only failed terminations armed for resume on partial failure.
     pub fn kill(&mut self) -> Vec<(u32, io::Error)> {
         let mut failures = Vec::new();
         for proc in &self.procs {
@@ -394,17 +399,17 @@ impl FrozenTree {
         // On a partial failure the caller still tries to resume the tree; keep
         // Drop armed until that resume succeeds so frozen processes are retried.
         self.disarmed = failures.is_empty();
+        if !self.disarmed {
+            self.procs
+                .retain(|p| failures.iter().any(|(pid, _)| *pid == p.pid));
+        }
         failures
     }
 
     fn all_gone(&self) -> bool {
         self.procs
             .iter()
-            .all(|proc| match os::process_creation_time(proc.pid) {
-                Ok(None) => true,
-                Ok(Some(actual)) => actual != proc.creation_time,
-                Err(_) => false,
-            })
+            .all(|p| os::has_exited(*p).unwrap_or(false))
     }
 }
 
@@ -413,7 +418,7 @@ impl Drop for FrozenTree {
         // If we are dropped without kill (an error path), resume the tree. If it
         // was already killed this is a harmless no-op.
         if !self.disarmed
-            && let Err(e) = resume_frozen(&self.procs)
+            && let Err(e) = resume_frozen(&mut self.procs)
         {
             eprintln!("警告：未能恢复被挂起的 DSH 进程: {e}");
         }
@@ -477,20 +482,6 @@ fn is_no_such_process(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(87) | Some(1168) | Some(3))
 }
 
-fn is_frozen_identity(frozen: &[FrozenProc], pid: u32) -> bool {
-    for proc in frozen.iter().filter(|p| p.pid == pid) {
-        match os::process_creation_time(pid) {
-            Ok(Some(actual)) if actual == proc.creation_time => {
-                return true;
-            }
-            Ok(Some(_)) | Ok(None) => {}
-            // If identity cannot be queried, do not suspend a process twice.
-            Err(_) => return true,
-        }
-    }
-    false
-}
-
 mod os {
     use super::*;
 
@@ -504,7 +495,9 @@ mod os {
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, timeout_ms: u32) -> u32;
         fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        fn GetSystemTimePreciseAsFileTime(time: *mut FileTime);
         fn GetProcessTimes(
             handle: *mut c_void,
             creation: *mut FileTime,
@@ -526,6 +519,12 @@ mod os {
 
     fn last_error() -> io::Error {
         io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
+    }
+
+    pub fn now_filetime() -> u64 {
+        let mut time = FileTime { low: 0, high: 0 };
+        unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
+        ((time.high as u64) << 32) | time.low as u64
     }
 
     fn creation_time(handle: *mut c_void) -> io::Result<u64> {
@@ -566,6 +565,22 @@ mod os {
         };
         unsafe { CloseHandle(handle) };
         result
+    }
+
+    pub fn has_exited(proc: FrozenProc) -> io::Result<bool> {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        // A terminated process may still have open handles (e.g. its parent).
+        with_matching_process(
+            proc.pid,
+            SYNCHRONIZE,
+            Some(proc.creation_time),
+            |handle, _| match unsafe { WaitForSingleObject(handle, 0) } {
+                0 => Ok(true),
+                258 => Ok(false),
+                _ => Err(last_error()),
+            },
+        )
+        .map(|state| state.unwrap_or(true))
     }
 
     pub fn process_creation_time(pid: u32) -> io::Result<Option<u64>> {
@@ -621,20 +636,20 @@ mod os {
     }
 }
 
-fn resume_frozen(procs: &[FrozenProc]) -> io::Result<()> {
+fn resume_frozen(procs: &mut Vec<FrozenProc>) -> io::Result<()> {
     let mut first_error = None;
-    for proc in procs.iter().rev() {
+    // Drop may retry, but never resume the same process twice.
+    procs.reverse();
+    procs.retain(|proc| {
         if let Err(e) = os::resume_process(proc.pid, Some(proc.creation_time))
             && !is_no_such_process(&e)
-            && first_error.is_none()
         {
-            first_error = Some(e);
+            first_error.get_or_insert(e);
+            return true;
         }
-    }
-    match first_error {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+        false
+    });
+    first_error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -670,7 +685,7 @@ mod tests {
             exe: Some(PathBuf::from(exe)),
             cmd: vec![exe.into(), r"C:\app\dsh-desktop-host\lib\index.js".into()],
             cmdline: String::new(),
-            started_epoch_ms: 0,
+            creation_time: 0,
         }
     }
 
@@ -684,7 +699,7 @@ mod tests {
             &install
         ));
         assert!(!is_allowed_host_executable(
-            &proc_with_exe(r"C:\Program Files\nodejs\node.exe", "node.exe"),
+            &proc_with_exe("node.exe", "node.exe"),
             &install
         ));
         assert!(is_allowed_host_executable(
@@ -695,7 +710,7 @@ mod tests {
             &install
         ));
         assert!(is_allowed_host_executable(
-            &proc_with_exe(r"C:\Program Files\nodejs\node.exe", "node.exe"),
+            &proc_with_exe("node.exe", "node.exe"),
             &None
         ));
     }
@@ -704,22 +719,58 @@ mod tests {
     fn process_identity_detects_pid_reuse() {
         let pid = std::process::id();
         let actual = os::process_creation_time(pid).unwrap().unwrap();
-        assert!(is_frozen_identity(
-            &[FrozenProc {
-                pid,
-                creation_time: actual,
-            }],
-            pid
-        ));
         let stale = FrozenProc {
             pid,
             creation_time: actual.wrapping_add(1),
         };
-        assert!(!is_frozen_identity(std::slice::from_ref(&stale), pid));
+        assert_ne!(
+            os::process_creation_time(pid).unwrap(),
+            Some(stale.creation_time)
+        );
         let tree = FrozenTree {
             procs: vec![stale],
             disarmed: true,
         };
         assert!(tree.all_gone(), "stale identity must not be signalled");
+    }
+
+    #[test]
+    fn rejects_reused_parent_and_multiple_independent_roots() {
+        let mut root = proc_with_exe("app", "app");
+        root.creation_time = 20;
+        let mut child = root.clone();
+        child.pid = 2;
+        child.ppid = Some(root.pid);
+        child.creation_time = 19;
+        let ids = HashSet::from([1, 2]);
+        assert!(snapshot_from_family(vec![root.clone(), child.clone()], &ids).is_err());
+        child.creation_time = 21;
+        let snap = snapshot_from_family(vec![root.clone(), child.clone()], &ids).unwrap();
+        assert_eq!(snap.roots.len(), 1);
+        child.ppid = None;
+        let other = snapshot_from_family(vec![root, child], &ids).unwrap();
+        assert!(other.validate_for_stop(&other).is_err());
+    }
+
+    #[test]
+    fn frozen_tree_requires_exact_identities_in_both_directions() {
+        let mut p = proc_with_exe("app", "app");
+        p.creation_time = 116_444_736_000_000_000 + 1234 * 10_000;
+        let mut snap = DshSnapshot {
+            roots: vec![p.clone()],
+            family: vec![p.clone()],
+        };
+        assert_eq!(snap.cutoff_ms(), 1234);
+        let tree = FrozenTree {
+            procs: vec![p.identity()],
+            disarmed: true,
+        };
+        assert!(tree.covers(&snap));
+        snap.family[0].creation_time += 1;
+        assert!(!tree.covers(&snap));
+        snap.family.clear();
+        assert!(!tree.covers(&snap));
+        snap.family = vec![p.clone(), p];
+        assert!(!tree.covers(&snap));
     }
 }

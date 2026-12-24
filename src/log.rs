@@ -15,8 +15,6 @@ use serde_json::Value;
 
 use crate::util::now_ms;
 
-const CUTOFF_MARGIN_MS: i64 = 3_000;
-
 #[derive(Debug, Clone)]
 pub struct TurnMark {
     pub turn: Value,
@@ -62,9 +60,15 @@ pub struct SessionState {
     /// Set when an event could not be parsed. It sticks until the file is
     /// truncated or replaced.
     pub problem: Option<String>,
+    // A new marker displaced unfinished work. Ignore only pre-launch markers.
+    displaced_at: Option<i64>,
 }
 
 impl SessionState {
+    fn note_displaced(&mut self, at: i64) {
+        self.displaced_at = Some(self.displaced_at.map_or(at, |last| last.max(at)));
+    }
+
     fn apply(&mut self, event: &Value) {
         let Some(kind) = event.get("type").and_then(Value::as_str) else {
             self.problem
@@ -95,14 +99,9 @@ impl SessionState {
                         .get_or_insert_with(|| "turn/start 缺少 turn 字段".into());
                     return;
                 };
-                if let Some(open) = &self.step
-                    && open.turn != turn
-                {
-                    // A malformed log can open a new turn without closing the
-                    // last step. The new turn is the current truth.
-                    self.step = None;
+                if let Some(open) = &self.turn {
+                    self.note_displaced(open.started_at);
                 }
-                self.calls.clear();
                 self.turn = Some(TurnMark {
                     turn,
                     started_at: at,
@@ -116,8 +115,9 @@ impl SessionState {
                 };
                 if self.turn.as_ref().is_some_and(|open| &open.turn == ended) {
                     self.turn = None;
-                    self.step = None;
-                    self.calls.clear();
+                    if let Some(step) = &self.step {
+                        self.note_displaced(step.started_at);
+                    }
                 }
             }
             "step/start" => {
@@ -128,9 +128,9 @@ impl SessionState {
                         .get_or_insert_with(|| "step/start 缺少 turn 或 step 字段".into());
                     return;
                 };
-                // A new step proves the previous one is no longer executing.
-                self.calls
-                    .retain(|_, call| call.turn == turn && call.step == step);
+                if let Some(open) = &self.step {
+                    self.note_displaced(open.started_at);
+                }
                 self.step = Some(StepMark {
                     turn,
                     step,
@@ -143,8 +143,6 @@ impl SessionState {
                         .get_or_insert_with(|| "step/end 缺少 turn 或 step 字段".into());
                     return;
                 };
-                self.calls
-                    .retain(|_, call| !(&call.turn == turn && &call.step == step));
                 let ends = self
                     .step
                     .as_ref()
@@ -183,6 +181,9 @@ impl SessionState {
                         }
                     },
                 };
+                if let Some(previous) = self.calls.get(&id) {
+                    self.note_displaced(previous.started_at);
+                }
                 self.calls.insert(
                     id,
                     CallMark {
@@ -263,34 +264,47 @@ impl SessionState {
     }
 
     fn live_work(&self, path: &Path, cutoff_ms: i64, pending_bytes: usize) -> SessionWork {
-        let pending_cutoff = cutoff_ms.saturating_sub(CUTOFF_MARGIN_MS);
+        let mut problem = self.problem.clone();
+        if self.displaced_at.is_some_and(|at| at >= cutoff_ms) {
+            problem.get_or_insert_with(|| "未闭合的回合、步骤或工具调用被新事件覆盖".into());
+        }
+        if self.calls.values().any(|call| {
+            call.started_at >= cutoff_ms
+                && !self
+                    .step
+                    .as_ref()
+                    .is_some_and(|step| step.turn == call.turn && step.step == call.step)
+        }) {
+            problem.get_or_insert_with(|| "工具调用缺少结果，无法确认对应步骤状态".into());
+        }
         let open_turn = self
             .turn
             .as_ref()
-            .filter(|t| t.started_at >= pending_cutoff)
+            .filter(|t| t.started_at >= cutoff_ms)
             .map(|t| t.turn.clone());
         let open_step = self
             .step
             .as_ref()
-            .filter(|s| s.started_at >= pending_cutoff)
+            .filter(|s| s.started_at >= cutoff_ms)
             .map(|s| (s.turn.clone(), s.step.clone()));
         let jobs = self
             .jobs
             .values()
-            .filter(|j| j.registered_at >= pending_cutoff)
+            .filter(|j| j.registered_at >= cutoff_ms)
             .count();
         let in_flight = self
             .calls
             .values()
-            .filter(|c| c.started_at >= pending_cutoff)
+            .filter(|c| c.started_at >= cutoff_ms)
             .count();
         let pending = self
             .queues
             .values()
             .flat_map(|q| q.iter())
-            .filter(|item| item.at >= pending_cutoff)
+            .filter(|item| item.at >= cutoff_ms)
             .count();
         let historical = self.turn.is_some()
+            || self.step.is_some()
             || !self.jobs.is_empty()
             || !self.calls.is_empty()
             || self.queues.values().any(|q| !q.is_empty());
@@ -308,8 +322,8 @@ impl SessionState {
             jobs,
             in_flight,
             pending,
-            uncertain: self.problem.is_some() || pending_bytes > 0,
-            problem: self.problem.clone(),
+            uncertain: problem.is_some() || pending_bytes > 0,
+            problem,
             last_type: self.last_type.clone(),
             historical_without_current_process,
         }
@@ -667,7 +681,23 @@ impl LogMonitor {
         let mut warnings = Vec::new();
         collect_logs(sessions_root, &mut files, &mut warnings);
         let seen: HashSet<&PathBuf> = files.iter().collect();
-        self.caches.retain(|p, _| seen.contains(p));
+        self.caches.retain(|p, cache| {
+            if seen.contains(p) {
+                return true;
+            }
+            let prior =
+                cache
+                    .state
+                    .live_work(p, cutoff_ms, cache.pending.len() + cache.line_buf.len());
+            if prior.has_live_work() || prior.uncertain {
+                warnings.push(format!(
+                    "活动或未判明的会话日志消失，等待恢复: {}",
+                    p.display()
+                ));
+                return true;
+            }
+            false
+        });
 
         let mut work = Vec::with_capacity(files.len());
         for path in &files {
@@ -695,7 +725,24 @@ impl LogMonitor {
             // Same-size rewrites and rotations cannot be told apart from an
             // unchanged file by length alone; when there is no new byte count
             // to read, treat any metadata/identity change as a replacement.
-            let mut reset = len < cache.offset || (len == cache.offset && metadata_changed);
+            let mut reset = cache.file_id != file_id
+                || cache.created != created
+                || len < cache.offset
+                || (len == cache.offset && metadata_changed);
+            if reset && len == 0 {
+                let prior = cache.state.live_work(
+                    path,
+                    cutoff_ms,
+                    cache.pending.len() + cache.line_buf.len(),
+                );
+                if prior.has_live_work() || prior.uncertain {
+                    warnings.push(format!(
+                        "活动或未判明的日志已清空，等待恢复: {}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
             if !reset
                 && cache.offset > 0
                 && (len != cache.offset || metadata_changed)
@@ -1119,5 +1166,72 @@ mod tests {
         let snap = monitor.scan(&root, 0);
         assert!(snap.work[0].open_turn.is_some());
         assert!(!snap.work[0].uncertain);
+    }
+
+    #[test]
+    fn step_and_turn_end_do_not_supply_a_missing_result() {
+        let mut s = SessionState::default();
+        s.apply(&ev("turn/start", 100, json!({"turn":1})));
+        s.apply(&ev("step/start", 101, json!({"turn":1,"step":1})));
+        s.apply(&ev(
+            "tool/call",
+            102,
+            json!({"callId":"c","turn":1,"step":1}),
+        ));
+        s.apply(&ev("step/end", 103, json!({"turn":1,"step":1})));
+        s.apply(&ev("turn/end", 104, json!({"turn":1})));
+        let w = s.live_work(Path::new("x"), 100, 0);
+        assert!(w.uncertain);
+        assert_eq!(w.in_flight, 1);
+        s.apply(&ev("tool/result", 105, json!({"toolCallId":"c"})));
+        let w = s.live_work(Path::new("x"), 100, 0);
+        assert!(!w.has_live_work() && !w.uncertain);
+    }
+
+    #[test]
+    fn displaced_turn_is_uncertain_only_in_its_own_process() {
+        let mut s = SessionState::default();
+        s.apply(&ev("turn/start", 100, json!({"turn":1})));
+        s.apply(&ev("turn/start", 101, json!({"turn":2})));
+        s.apply(&ev("turn/end", 102, json!({"turn":2})));
+        assert!(s.live_work(Path::new("x"), 100, 0).uncertain);
+        assert!(!s.live_work(Path::new("x"), 101, 0).uncertain);
+        s.apply(&ev("turn/start", 103, json!({"turn":3})));
+        assert!(!s.live_work(Path::new("x"), 104, 0).has_live_work());
+    }
+
+    #[test]
+    fn missing_active_file_blocks_until_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.v4.jsonl");
+        let start = ev("turn/start", 100, json!({"turn":1}));
+        fs::write(&file, format!("{start}\n")).unwrap();
+        let mut m = LogMonitor::new();
+        assert!(m.scan(dir.path(), 0).has_live_work());
+        fs::remove_file(&file).unwrap();
+        for _ in 0..2 {
+            let snap = m.scan(dir.path(), 0);
+            assert!(!snap.is_safe_point() && !snap.is_complete());
+        }
+        fs::write(&file, "").unwrap();
+        assert!(!m.scan(dir.path(), 0).is_safe_point());
+        let end = ev("turn/end", 101, json!({"turn":1}));
+        fs::write(&file, format!("{start}\n{end}\n")).unwrap();
+        assert!(m.scan(dir.path(), 0).is_complete());
+    }
+
+    #[test]
+    fn larger_replacement_with_matching_fingerprints_is_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.v4.jsonl");
+        let pad = " ".repeat(96);
+        let active = ev("job/registered", 100, json!({"jobId":"j"})).to_string();
+        fs::write(&file, format!("{pad}{}\n{pad}\n", " ".repeat(active.len()))).unwrap();
+        let mut m = LogMonitor::new();
+        assert!(m.scan(dir.path(), 0).is_complete());
+        fs::rename(&file, dir.path().join("old")).unwrap();
+        fs::write(&file, format!("{pad}{active}\n{pad}\n\n")).unwrap();
+
+        assert_eq!(m.scan(dir.path(), 0).totals().jobs, 1);
     }
 }

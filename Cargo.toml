@@ -1,8 +1,8 @@
 [package]
 name = "dvm"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 description = "Switch DeepSeek Harness Desktop profiles through a directory link"
 authors = ["dyh64"]
 license = "MIT"

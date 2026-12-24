@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -26,26 +27,27 @@ pub fn inspect(path: &Path) -> io::Result<LinkState> {
         // path with share mode 0, which fails with a sharing violation while
         // DSH Desktop has its live profile directory open.
         let target = fs::read_link(path)?;
-        // Resolve relative to the link's parent. If the target is absent, err on
-        // the side of calling it a directory link: the profile is a directory.
-        let absolute = if target.is_absolute() {
-            target.clone()
+        // The reparse point itself records the kind, even for dangling links.
+        return Ok(if meta.file_type().is_symlink_dir() {
+            LinkState::DirLink(target)
         } else {
-            path.parent().unwrap_or(Path::new(".")).join(&target)
-        };
-        return Ok(
-            if fs::metadata(&absolute).map(|m| m.is_dir()).unwrap_or(true) {
-                LinkState::DirLink(target)
-            } else {
-                LinkState::OtherLink(target)
-            },
-        );
+            LinkState::OtherLink(target)
+        });
     }
     if meta.is_dir() {
         Ok(LinkState::RealDir)
     } else {
         Ok(LinkState::Other)
     }
+}
+
+pub fn move_dir_link(from: &Path, to: &Path) -> io::Result<()> {
+    if !matches!(inspect(from)?, LinkState::DirLink(_))
+        || !matches!(inspect(to)?, LinkState::Missing)
+    {
+        return Err(io::Error::other("目录链接已改变或目标已被占用"));
+    }
+    fs::rename(from, to)
 }
 
 /// Create a directory link as an NTFS junction, which does not require
@@ -118,5 +120,15 @@ mod tests {
             .open(&link)
             .unwrap();
         assert!(matches!(inspect(&link).unwrap(), LinkState::DirLink(_)));
+    }
+
+    #[test]
+    fn dangling_file_link_keeps_its_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file-link");
+        if std::os::windows::fs::symlink_file(dir.path().join("missing"), &path).is_ok() {
+            assert!(matches!(inspect(&path).unwrap(), LinkState::OtherLink(_)));
+            assert!(remove_dir_link(&path).is_err());
+        }
     }
 }

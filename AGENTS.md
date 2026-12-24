@@ -1,104 +1,86 @@
 # AGENTS.md
 
-本文件面向在此仓库中工作的编码代理和贡献者。面向用户的安装、命令教程在 [README.md](README.md)；这里记录软件边界、架构、必须保持的不变量和验证方法。**改变行为、命令或限制时，同时更新两份文档。**
+本文件记录 dvm 的工程约束和验证方法。用户安装、命令教程、故障处理和手动还原步骤见 [README.md](README.md)。**改变行为、命令、路径或限制时，同时更新两份文档和相关 CLI 帮助。**
 
-## 分支
+## 1. 工作边界
 
-- `main` 只保留 Windows 实现并面向用户发布，不包含 Unix 代码路径。
-- `dev` 是 Windows / Unix 混合开发分支，保留尚未在 Unix 构建、实测的 `cfg(unix)` 路径。
-- Windows 通用修复应同步到 `dev`；Unix 专用改动只提交到 `dev`，不要合入 `main`。跨平台的说明只放在本文件，非 AGENTS 文档不要提及 Unix 分支。
+- dvm 是独立的 Rust CLI，通过 NTFS junction 管理官方 DeepSeek Harness Desktop 固定读取的 `profiles/desktop`。不修改 DSH 本体或安装目录，不管理 `dsh --profile web` 等其他独立实例。用户界面和文档以中文为主，错误应给出可操作的提示。
+- 发布目标仅限 Windows 10/11 x64 + MSVC。项目采用 MIT 许可证，修改、分发时保留 `LICENSE` 中的版权与许可声明。
+- **测试禁止操作真实的 `%USERPROFILE%\.dsh` 或结束真实 Desktop。** 代理本身可能就在 Desktop 进程树中。文件测试用 `tempfile`，CLI 测试显式设置临时 `DSH_HOME`、清除继承的 `DVM_HOME` 和 `DVM_DSH_EXE`，用唯一的 `DVM_DSH_CMDLINE_MARKER` 识别假 Desktop。对真实安装最多手动运行只读的 `dvm status`。
+- 状态不明时优先等待或报错。不得为缩短测试时间放宽 `safe` / `wait`。磁盘日志不能提供事务性 checkpoint，终止 Desktop、切换链接和重新启动也不构成原子操作。
 
-## 定位与硬约束
+### 分支
 
-- dvm 是外部的 Rust 命令行工具，对官方 DeepSeek Harness Desktop 的固定 profile 路径做目录链接切换，行为参考 nvm / pyenv：版本库、当前版本链接、切换前处理运行中的进程。
-- 项目以 MIT 许可证发布；修改或分发时保留 `LICENSE` 中的版权与许可声明。
-- 它不修改 DSH 本体，也不是 DSH 官方功能。不要为了这个工具去改动 DSH 安装目录；它只依赖 Desktop 读取 `$DSH_HOME/profiles/desktop` 以及可观察的磁盘日志。
-- **仅支持 Windows 10/11 x64 + MSVC。**
-- 用户可见文案和文档以中文为主。CLI 的 `--help`、报错、交互提示是用户界面，改错误文案时保持可操作。
-- 只管理 **Desktop** 的 profile。`dsh --profile web` 或其他 profile 名启动的是别的实例，与本工具无关。
-- **测试绝不能操作真实的 `%USERPROFILE%\.dsh`，也不能结束真实的 DSH Desktop。** 所有会改动文件的测试使用 `tempfile` 提供的临时 `DSH_HOME`；端到端测试用 `DVM_DSH_CMDLINE_MARKER` 启动假 Desktop。对真实安装最多手动运行只读的 `dvm status` 做诊断。尤其本仓库的 agent 常常就运行在待切换的 Desktop 进程树内。
-- 不要为了让测试更快或“看起来安全”而放宽状态判定。`safe` / `wait` 宁可多等，也不能在无法确定时误杀。外部工具没有事务性 checkpoint 能力，不要在文档或输出里暗示有。
+- `main` 只保留 Windows 发布实现，不引入 Unix 代码路径。
+- `dev` 保留 Windows / Unix 混合开发实现。Windows 通用修复应同步到 `dev`，保留已有平台分支。Unix 专用改动仅提交到 `dev`，不要合入 `main`。
+- 跨平台说明只写在本文件。其他文档不要提及 Unix 分支。开发分支上的本机测试不能替代 Windows 验证。
 
-## 默认路径与数据模型
+## 2. 数据和命令约定
 
 ```text
 $DSH_HOME/                         默认 %USERPROFILE%\.dsh
-  profiles/desktop                 ← DSH 固定读取的入口；受管后是 junction
-  dvm/                             $DVM_HOME，默认在 DSH_HOME 下
+  profiles/desktop                 Desktop 固定入口，接管后为 junction
+  dvm/                             默认 $DVM_HOME，可独立覆盖
     versions/<name>/               版本的真实目录
-    lock                           跨进程版本库锁（fs2）
-  sessions/**/session.v4.jsonl*    DSH 写；dvm 只读
+    lock                           同一版本库的 fs2 跨进程锁
+  sessions/**/session.v4.jsonl     明文日志，只读
+  sessions/**/session.v4.jsonl.zstd  多帧压缩日志，只读
 ```
 
-- `DSH_HOME`、`DVM_HOME` 的发现和环境变量覆盖在 `src/paths.rs`；路径统一显示时去掉 Windows `\\?\` 前缀。
-- 不存在版本元数据库：版本就是 `versions` 下的真实目录，状态从文件系统、链接和环境推导。
-- 版本名由 `util::validate_name` 校验：1–80 字符，ASCII 字母或数字开头，仅含 ASCII 字母、数字、`-`、`_`、`.`，不以 `.` 结尾，拒绝 Windows 保留设备名。不要绕过它构造路径。
-- Windows 用 NTFS junction（`junction::create`），无需管理员权限或开发者模式。
+版本由文件系统和入口链接推导，无版本元数据库。用 `Paths::discover` 解析路径，显示时去掉 Windows `\\?\` 前缀。版本名必须经过 `util::validate_name`，长度 1–80，以 ASCII 字母或数字开头，仅允许 ASCII 字母、数字、`-`、`_`、`.`，禁止末尾点、路径分隔符和 Windows 保留设备名。判断活动版本统一用 `CurrentProfile::is_active`，忽略 ASCII 大小写，包括 CLI 预检、列表和持锁后的底层操作。
 
-## 命令语义
-
-| 命令（别名） | 必须保持的语义 |
+| 命令 | 必须保持的语义 |
 | --- | --- |
-| `init [NAME]` / `adopt NAME` | 只接管**未被管理且真实存在**的 `desktop` 目录，默认名 `default`。将真实目录移入版本库，在原位置创建指向它的链接。目录不存在、已是链接或是未知状态时报错，不要猜测或覆盖。Desktop 在运行时走 `ensure_desktop_stopped`。 |
-| `use NAME` / `switch NAME` | 检查目标存在、当前状态合法、Desktop 是否运行后切换链接。已经激活是无操作。版本不存在等错误必须先于停止 Desktop 报出。只切链接，不启动 Desktop。 |
-| `create NAME [--from NAME_OR_PATH]` / `clone` | 复制一个新版本，**不激活**。省略来源用当前 profile。仅当来源位于当前活动 profile 内时才需要停止 Desktop；从非活动版本复制不能去停它。 |
-| `list` / `ls`、`current` / `cur`、`status` / `st` | 只读。`list` 还要能显示未管理真实目录、悬空或未知链接等异常状态。 |
-| `rename OLD NEW` | 只重命名未激活版本。 |
-| `remove NAME` / `rm` | 只删除未激活版本。交互确认；非交互要 `--yes`/`-y`。 |
+| `init [NAME]` / `adopt NAME` | `init` 默认名为 `default`。只接管真实存在、尚未受管的目录。缺失、链接、未知类型或目标被占用均拒绝。 |
+| `use NAME` / `switch NAME` | 先检查目标和当前状态，持锁后复查。已激活则无操作，目标不存在等错误必须在停止 Desktop 前报出。仅切链接，不启动 Desktop。 |
+| `create NAME [--from NAME_OR_PATH]` / `clone` | 复制当前 profile、指定版本或路径，不激活。仅当来源位于活动 profile 内才走停止流程，复制非活动版本不能结束 Desktop。 |
+| `list` / `ls`、`current` / `cur`、`status` / `st` | 只读。`list` 标出活动版本并显示未接管、悬空或未知链接。`status` 显示路径、识别方式和进程状态，检测到 Desktop 时再显示工作状态。 |
+| `rename OLD NEW` | 只重命名已存在的非活动版本。即使新旧名字相同，也要先验证源版本和活动状态。 |
+| `remove NAME` / `rm` | 只删除非活动版本。需要交互确认或 `--yes` / `-y`，非交互无确认必须拒绝。 |
 
-- `init`、`adopt`、`use`、`create` 共享 `--on-busy <kill|safe|wait>`、`--timeout <秒>`、`--poll-ms <毫秒>`（默认 50，范围 20–5000）。选项解析在 `src/main.rs`，共享停止逻辑在 `src/busy.rs`。
-- 同一版本库的修改通过 `$DVM_HOME/lock` 串行化。执行一个新的文件系统操作前，先考虑它是否应经过版本的校验、准备、切换和回滚流程，不要只在 `main.rs` 里拼路径。
-- 如果已经结束了 Desktop，但随后替换链接失败，现有实现可能留下“Desktop 已停、profile 未变”的结果，并尝试恢复旧链接。不要把它描述成整个命令原子生效。
+`init`、`adopt`、`use`、`create` 共享 `--on-busy <kill|safe|wait>`、`--timeout <秒>`（正整数）和 `--poll-ms <毫秒>`（默认 50，范围 20–5000）。入口在 `src/main.rs`，停止策略在 `src/busy.rs`。修改选项时同步 `StopArgs`、`StopOptions`、帮助、文档和回归测试。
 
-## 文件系统不变量（高优先级）
+## 3. 文件操作与回滚
 
-- **切换入口只能用 `src/link.rs` 的辅助函数。** 本地 `LinkState` 区分 `Missing`、`RealDir`、`DirLink`、`OtherLink`、`Other`。移除目录链接只删除链接本身，绝不碰目标：
-  - Windows 上 `fs::remove_dir(link)` 删除 junction / 目录 symlink 本身。
-  - 不要使用 `junction::delete`：它只清 reparse point，会留下一个空目录。
-  - 不要把 `remove_dir_all` 用在一个可能是链接的路径上；目标目录才可以递归删除。
-- **检查链接不要用 `junction::exists` / `get_target`。** junction 2.1.0 的 `open_reparse_point` 用 share mode 0 打开重解析点；真实 Desktop 打开 profile 时会触发 `os error 32`（“另一个程序正在使用此文件，进程无法访问”）。现在用 `fs::symlink_metadata` 的 `file_type().is_symlink()` 和 `fs::read_link`，Windows 上 junction 与目录 symlink 都能识别。`src/link.rs` 有一个用独占句柄复现该场景的 Windows 回归测试，不要删或改回旧 API。
-- 切换时先准备临时 junction，把旧链接让开，再把临时链接改名到 `profiles/desktop`；失败要尝试恢复旧链接。临时名字留在 profiles 同目录，便于最终改名；测试/手工探针留下的临时链接要清理。
-- `init` 同卷时移动目录；跨卷时先复制，再切换链接，最后删除原目录的备份。`create` / 跨卷复制要保留目录链接，并把**指向源版本内部**的链接改指向副本内的对应位置，使副本不依赖源版本继续存在；指向外部的链接保持原目标。Windows 上没有权限创建文件符号链接时现有实现会退回复制文件内容。改复制逻辑时用带链接的 fixture 验证，不能假设普通递归复制足够。
-- 所有删除、改名、切换路径操作都先检查目标属于预期位置；不要接受版本名里的路径分隔符。保留现有的回滚/清理结构，新增临时目录时也确保失败路径会清理且不误删用户内容。
+1. 修改版本库时持有 `$DVM_HOME/lock`。该锁只串行化同库 dvm 操作。版本必须是 `versions` 的真实直接子目录，目标名称被文件、目录或悬空链接占用时不可覆盖。临时路径检查遇到权限或 I/O 错误要直接报错。
+2. 入口检查、创建、移动和移除使用 `src/link.rs`。区分 `Missing`、`RealDir`、`DirLink`、`OtherLink`、`Other`。用 `symlink_metadata`、`FileTypeExt::is_symlink_dir` 和 `read_link` 区分链接，不能靠目标存在性猜测悬空链接类型。
+3. 创建目录链接使用 `junction::create`，无需管理员权限或开发者模式。不要使用 `junction::exists` / `get_target`，junction 2.1.0 内部以 share mode 0 打开重解析点，Desktop 持有目录时可触发共享违规（os error 32）。保留独占句柄回归测试。
+4. Windows 上用 `fs::remove_dir` 删除目录链接本身。`junction::delete` 会留下空目录，禁止使用。不得对可能是链接的路径调用 `remove_dir_all`。递归清理限于确认归属、类型为真实目录的目标，不能清除未成功创建的目录或回滚需要的备份。
+5. `use` 在 `profiles` 同目录准备新 junction，复查取消和 Desktop 状态，将原链接移至临时名，再安装并验证新链接。失败时尝试把原链接移回，成功后才清理旧链接。失败信息需说明恢复结果及遗留备份位置。
+6. `init` 同卷移动真实目录，跨卷先复制、准备入口并复查，再备份原目录、安装并验证链接，最后删除备份。`create` 先独占创建暂存根目录，空来源也能复制。发布前再次检查取消和必要的 Desktop 状态。
+7. 复制时不递归进入目录链接。内部链接按最终版本路径重定向，兼顾入口别名、真实路径和大小写差异。外部链接保持原目标。创建文件符号链接权限不足时可回退到复制文件内容。同卷接管和重命名还需修正内部绝对链接，保留相对链接。替换期间保留原链接，失败时逆序恢复并尝试恢复原目录名。
 
-## 进程与任务安全的顺序
+## 4. 结束 Desktop 的顺序
 
-1. **识别**：`src/process.rs` 根据 `DVM_DSH_EXE`（或默认安装路径）匹配 Desktop 可执行文件，并用 `dsh-desktop-host` 命令行特征辅助发现进程树。`DVM_DSH_CMDLINE_MARKER` 是测试/开发专用的完全替代识别，不要用于日常。无法识别时会漏掉 Desktop，因此未知安装位置需靠环境变量；不要把猜测改成盲目结束其它进程。
-2. **自己是否在树内**：如果当前 dvm 是 DSH 进程树的后代，切换会先杀掉自己，必须在改动前拒绝。不要删除这个检查。
-3. **决定 busy 策略**：`ensure_desktop_stopped` 只有在 Desktop 未运行，或日志确认没有活动工作且状态明确时才不提问地结束它。初始判定空闲后若在真正结束前出现新活动或状态不确定，没有显式 `--on-busy` 时必须恢复进程、报错且不改 profile；有活动工作或状态不确定时，交互终端三选一；非交互必须显式 `--on-busy`，否则返回错误、不杀进程、不改 profile。不能静默 `kill`。
-4. **先冻结再复核**：`safe`/`wait` 的条件满足后，先挂起整个进程树（`NtSuspendProcess`），重新枚举并读取日志，确认仍满足、仍是刚冻结的那一批 PID，再直接终止整树。不是优雅关闭：`safe` 可能停在回合中间，必须保证后续步骤不再跑。保持 PID 复用防护、部分失败处理；任何提前返回都要恢复误冻结的进程。
-5. **杀后确认再动链接**：等所有相关 PID 消失，并确认没有新的 Desktop 出现，才替换链接。结束进程之后、真正切换之前，用户仍可能手动启动 Desktop；现有实现检测到新进程会报错放弃。不存在阻止 Desktop 启动的文件系统锁，不要承诺这个窗口是原子的。
-6. **等待的取消与超时**：`--timeout` 只用于 `safe`/`wait`；超时、无 TTY、无效输入或 `Ctrl+C` 都取消且不改 profile。处理 `ctrlc` 注册/恢复的正反路径，不要吞掉恢复错误。`README.md` 中不得把 timeout 写成“已杀之后还能恢复 Desktop”。
-7. `kill` 立即终止整棵 Desktop 进程树；`use` 永远不会自动启动 Desktop。切换完成后应由用户手动重开。
+1. **识别进程。** 使用 `DVM_DSH_EXE` 或默认安装路径，并用独立的 `dsh-desktop-host` 脚本参数辅助识别。安装路径未知可能漏检，应提示配置，禁止宽泛匹配。`DVM_DSH_CMDLINE_MARKER` 仅供测试和开发，完全替代正常识别。
+2. **确认身份。** 进程身份由 PID 和 Windows 创建时间共同确定。核对父进程不能晚于子进程，折叠同树内的重复根。身份无法核实、dvm 在目标树中、存在多个独立根或等待期间主进程更换时拒绝停止，显式 `kill` 也不豁免。不要用单份日志推断多个实例的工作状态。
+3. **选择策略。** 未检测到 Desktop 可继续操作。只有日志明确空闲才允许自动停止。有活动或不确定时，交互终端接受 `1/2/3` 或 `kill/safe/wait`。无效输入、EOF 或非交互且未指定策略均取消。初判空闲后出现活动或不确定状态，无显式策略时必须恢复已挂起的进程并报错。
+4. **等待和取消。** `--timeout` 只适用于 `safe` / `wait`，限制轮询休眠不超过剩余时间。在等待循环、冻结前和最终终止前复查期限及 Ctrl+C。超时或取消时不开始终止，不改 profile。用 `InterruptGuard` 保护冻结和文件变更，传播注册、恢复及清理失败。已经发出终止请求后无法恢复已终止进程。
+5. **冻结后复核。** 先根后子，使用 `NtSuspendProcess`，首次挂起、恢复和终止都要在同一操作句柄上核对创建时间。冻结后重新枚举，要求 PID 与创建时间集合双向一致，再读取日志确认条件仍满足。树变化时先恢复再重试或报错。提前退出必须恢复，部分恢复失败时只重试失败的进程。
+6. **终止与切换。** `kill` 不等工作结束。`safe` / `wait` 条件满足后同样用 `TerminateProcess` 强制结束。部分失败只能恢复未终止的进程，不可报告整个 Desktop 已恢复。确认原进程均已退出，检查新 Desktop，入口变更前再复查。发现重启则放弃。切换失败可能留下“Desktop 已停、profile 未变”。完成后由用户手动重开。
 
-### 日志重放：safe / wait 的精确含义
+## 5. 日志重放和安全判定
 
-- 来源是 `$DSH_HOME/sessions/**/session.v4.jsonl*`，实现通过 `zstd` / `zstd-safe` 读取 **多 frame** zstd 和明文 JSONL。历史 bug：只解码第一个 zstd frame 会漏事件；测试 fixture 包含多 frame。读取必须允许文件追加/轮转，并保守处理最后一行不完整。
-- 只把**本次 Desktop 进程启动之后**的事件算作当前工作；旧进程遗留的未闭合回合不算活动工作，`status` 可以提示 stale 状态。之后 DSH 自动恢复旧会话会产生新事件并重新计入。不要把旧未闭合记录当成本次必须等待的回合，也不要从此完全忽略新事件。
-- `safe` 条件：没有在途工具调用、运行中的后台作业、排队消息，所有相关日志状态可确定、无阻断性警告。**仍允许有未闭合的回合或步骤**：它可能停在工具完成与下一步之间，不代表任务完成。结束进程会丢掉该回合之后的内存中进度；已经落盘的工具结果和文件仍在。
-- `wait` 条件：当前所有回合、步骤、工具调用、后台作业、排队消息都结束，且没有不确定状态。等待过程中新消息会延长等待。
-- 日志打了一半、无法解码、未知的新事件组合等不确定状态，不能被当成“空闲”或忽略：`safe`/`wait` 不满足，除非状态恢复、用户取消或超时。只有确认无当前活动且状态确定时才自动停止。
-- 这是对 DSH 磁盘日志的启发式重放，不是 DSH 提供的暂停、排空、checkpoint API。DSH 升级改变事件会让 dvm 更保守，需要适配。只扫描默认 sessions 位置；不跟踪完全脱离日志的独立后台子进程。用户文档必须保留这些边界。
+- 只读取默认 `sessions` 树。增量解析明文 JSONL 和所有完整 zstd frame。末帧不完整、尾行无换行、无法解码、缺少必要字段、未知事件或扫描错误均会阻止自动停止和两种等待策略通过。
+- 用 Desktop 创建时间的毫秒值作为本次工作起点，不额外计入启动前几秒。旧进程遗留的未闭合记录仅作历史提示。自动恢复会话产生的新活动必须重新计入。
+- `tool/call` 必须等匹配的 `tool/result`。不能用回合或步骤切换清空工具调用。未闭合的当前标记被覆盖时按不确定处理。改事件规则时一并检查 `SessionState::apply`、`live_work`、工作汇总、`describe_work` 和测试样例。
+- 文件身份改变或截短时从头重放，不能只凭首尾指纹把新文件视为追加。等待期间，已知活动或不确定的日志消失、清空时必须阻断判定，直至恢复、超时或取消。
+- **safe** 要求没有在途工具、运行中的后台作业、排队消息、不确定会话和扫描警告。允许回合或步骤未结束，终止会丢掉后续内存进度，已落盘的工具结果和文件仍在。
+- **wait** 另要求所有回合和步骤已结束。等待期间新增的消息也要计入。
+- 以上均为磁盘日志的启发式重放。DSH 升级可能改变事件，完全脱离日志的独立后台子进程无法靠重放跟踪。用户文档须保留这些边界。
 
-## 模块地图
+## 6. 模块与验证
 
-| 文件 | 职责 | 修改时重点看 |
-| --- | --- | --- |
-| `src/main.rs` | clap 子命令、交互提示的入口、`status` 输出 | 选项/输出变化同步帮助、`README.md` |
-| `src/paths.rs` | DSH/DVM 路径发现、环境变量、跨进程文件锁 | 不要改变受管路径的默认含义 |
-| `src/link.rs` | 创建/检查/删除 Windows junction | 共享违规回归测试、绝不动目标 |
-| `src/store.rs` | 接管、复制、切换、重命名、删除、回滚 | 链接保留/重定向、回滚清理 |
-| `src/process.rs` | DSH 进程树识别，整树挂起/恢复/终止，PID 复用与部分失败 | 恢复路径、不误杀、树变化重试 |
-| `src/log.rs` | 增量读取 zstd 多 frame / 明文 JSONL，重放事件，计算 safe/wait | 不完整行、未知事件保守处理、多 frame fixture |
-| `src/busy.rs` | 交互选择、等待循环、超时/取消、冻结后二次确认 | 所有取消/失败分支不误杀、不误改 |
-| `src/util.rs` | 版本名校验、路径显示、时间 | 名称安全 |
-| `tests/cli_switching.rs` | Windows 端到端测试 | 临时 DSH_HOME、假 Desktop、真实驱动 CLI |
+| 模块 | 职责和重点回归 |
+| --- | --- |
+| `src/main.rs`、`src/util.rs` | clap 命令与别名、状态输出、版本名、路径显示和时间 |
+| `src/paths.rs` | 环境变量、活动来源判断、fs2 版本库锁 |
+| `src/link.rs`、`src/store.rs` | 链接类型与共享违规、接管、空目录复制、链接重定向、大小写、替换失败和回滚 |
+| `src/process.rs`、`src/busy.rs` | 创建时间、父子关系、冻结集合、恢复、取消、超时、冻结后注入新活动 |
+| `src/log.rs` | 多帧和尾部、历史状态、事件缺失、日志消失与轮转 |
+| `tests/cli_switching.rs` | Windows CLI、PowerShell 假 Desktop、临时 profile 的实际内容与进程存活状态 |
 
-依赖（见 `Cargo.toml` / `Cargo.lock`）：clap 4、ctrlc、fs2、junction、serde_json、sysinfo、zstd/zstd-safe；测试用 tempfile。保持依赖精简，升级依赖后跑完整检查。
-
-## 构建与验证
-
-前置：Rust stable，**Rust 1.88+、edition 2024**（实测 rustc 1.100.0）；Windows 上还要 MSVC Build Tools 的 C++ 工具链和 Windows SDK。产物是 `target\release\dvm.exe`。
+使用 Rust stable **1.95+**（edition 2024，锁定的 `sysinfo 0.40.5` 要求 1.95）、MSVC Build Tools 的 C++ 工具链和 Windows SDK。依赖见 `Cargo.toml` 和 `Cargo.lock`，保持精简。修改切换、冻结或日志状态机，以及升级依赖后，都要在 Windows 上跑完整检查。
 
 ```powershell
 cargo fmt --check
@@ -107,21 +89,34 @@ cargo test
 cargo build --release
 ```
 
-当前自动测试为 26 个单元测试 + 5 个 Windows 端到端测试；端到端测试只能在 Windows 上运行，交叉 clippy/编译不能替代。`cargo test` 默认会编译测试需要的二进制；需要给用户可运行的产物时再执行 release 构建。任何改变切换、进程冻结或日志状态机的改动都必须在 Windows 上重跑完整检查，不能只靠 `cargo check`。
+- 发布产物是 `target\release\dvm.exe`。以 `cargo test -- --list` 核对当前平台可用测试，不把其他平台跳过的测试算作通过。
+- 假 Desktop 测试要同时验证进程、链接和文件内容。冻结后注入活动的测试还要确认假进程恢复执行。失败测试应检查临时路径清理、备份和原目录内容。
+- 交叉编译与 Clippy 不能证明 Windows API 行为。无法在 Windows 实测时，明确列出已执行项目和待验证项目，不得把交叉检查报告为实机通过。
+- 提交前核对 README 与本文件的行为、命令和限制一致，确认未引入真实 profile 访问、未遗留测试链接，且分支范围正确。
 
-测试分布：
+### Windows 发布
 
-- `src/` 内单元测试覆盖路径/名称校验、链接检查（包括 profile 被独占打开时 `inspect` 仍成功）、接管/复制/切换/删除与回滚、日志状态机（多 frame zstd、不完整行、缺失日志）。有的 store 测试在 Windows 上创建 junction，按平台门控。
-- `tests/cli_switching.rs` 是 Windows 端到端测试：用 `DVM_DSH_CMDLINE_MARKER` 启动无关的 `powershell.exe Start-Sleep` 冒充 Desktop，构造多 frame session 日志，驱动 `dvm use --on-busy kill|safe|wait`，验证等待、冻结后二次确认、非交互拒绝、空闲自动停止、profile 内容确实切换。
-- 测试全部用临时 `DSH_HOME`；不要为了测试方便改真实 profile 或启动真实 Desktop。`dvm status` 对真实使用中 Desktop 的只读检查是人工验证项，不属于自动测试。
+推送 `main` 或手动运行 `.github/workflows/windows.yml` 会在 Windows x64 上检查、测试、构建并生成构建附件。发布前同步修改 `Cargo.toml` 与 `Cargo.lock` 中 dvm 的版本号，确认目标提交的 Windows 检查通过后，再推送对应的附注标签（例如 `v0.1.1`）。标签附注用作发布说明，只列已交付内容。推送版本标签会重新校验版本并构建，通过后自动创建 GitHub Release，上传 `dvm.exe` 和 `dvm.exe.sha256`。发布后核对附件与摘要。
 
-## 常见陷阱与改动指引
+## 7. 待实现：Desktop 协作插件、连接桥与切换后重启
 
-- 改 CLI 选项：先改 `main.rs` 的 clap 定义及共享的 `StopOptions`，再改调用链；补一个端到端或单元回归；同步 `README.md` 的命令表和本文件语义表。
-- 改日志事件：在 `log.rs` 的事件重放与 `describe_work` 中同时处理，更新多 frame/不完整/未知事件的单测和 E2E fixture。不要用全局“看到 turn 结束就是空闲”的快路径替代保守状态机。
-- 改进程处理：保留冻结后复核、禁止杀自己、等待 PID 消失、PID 复用保护。进程挂起/终止使用 Windows API（`NtSuspendProcess`、`TerminateProcess`），必须用假 Desktop 的端到端测试验证，不能因 clippy/编译通过就认为安全。
-- 改链接/切换：保留临时链接、失败回滚、新 Desktop 检测；绝不对可能是链接的路径递归删除。写一个假的切换失败测试比口头保证可靠。
-- `src/store.rs`、`src/log.rs` 中有较多过程测试辅助代码，注意生产逻辑与测试用辅助不要互相破坏。
-- 文档分工：`README.md` 是用户教程（二进制安装与 PATH、`init` → `create` → `use` 流程、三种 busy 模式、常见问题、还原、Rust 构建）；`AGENTS.md` 是这份工程约束。不要把本文件的不变量全量灌回 README，也不要把用户教程删成只有模块表。
+**以下仅为设计草案，v0.1.1 未实现。** 当前 `use` 仍按第 4、5 节重放磁盘日志、停止 Desktop 和切换链接，用户手动重开。下列消息、插件名和命令均不能作为现有接口使用。
 
-完成前的最小清单：代码和测试改动完成 → `cargo fmt --check` → 严格 clippy → `cargo test` → `cargo build --release` → 若改过行为/命令/路径，核对 README 与 AGENTS 中的说明和限制仍然准确。
+### 安装和分工
+
+- 拟通过官方 Desktop profile 插件机制安装 `dvm-bridge`。首次接管时检查兼容性，完全退出 Desktop 后安装，下次启动加载。克隆后核对插件能否独立加载，已有版本提供单独安装和移除途径。不注入进程，不改 DSH 安装目录。
+- Rust CLI 持有版本库锁，负责目标预检、进程身份验证、超时和取消、停止进程、切换与回滚。插件只观察和短暂保持 Agent 的执行边界，不改版本目录、不结束进程。
+- 连接桥拟使用仅限当前用户的 Windows 命名管道。握手核对协议版本、Host 进程身份及所属 Desktop 树、`DSH_HOME`、活动 profile 和请求 ID，拒绝错误实例或过期通知。插件随 Desktop 加载，仅在收到请求时启用等待逻辑，dvm 无需常驻。
+
+### 一次切换
+
+1. 用户执行 `dvm use NAME`，沿用目标预检和忙碌策略。已激活时无操作。`kill` 沿用外部终止路径。`safe` / `wait` 发送等待请求，提示“等待 Agent 到达安全点”或“等待当前任务完成”，显示“按 Ctrl+C 取消”。等待期间不再要求第二次确认。
+2. 插件先枚举已有 Agent，再持续跟踪创建、销毁和状态变化，避免漏掉子 Agent。检查所有相关会话的后台作业、无归属作业、两类 inbox 队列及已领取但尚未处理的消息。处理相互依赖时避免暂停被其他任务等待的 Agent。
+3. `safe` 候选钩子为异步 `agent/pre-step`，满足安全条件后暂缓下一步骤，空闲 Agent 也要覆盖。`wait` 观察 `agent/status`，在真正空闲时同步尝试 `runMaintenance()`，保持到本次请求结束。维护期间新消息仍能入队，不能只凭 `idle` 或单个 `turn/end` 放行。
+4. 条件满足后，验证会话写入已排空并发送 `READY` 唤醒 CLI，短暂保持执行边界。新活动使就绪失效时撤销通知，释放必要的保持并继续等待。CLI 复核请求、进程身份、取消和期限，随后停止原树、确认退出、切换并校验入口。不得把一次通知视为全局锁或事务性 checkpoint。
+5. 拟仅在本次 `use` 确实停止了原 Desktop 且切换成功后，使用已核实的启动路径重新打开。原本未运行则保持关闭。若切换失败，只有确认原入口已恢复才考虑重开原环境。启动失败应分别报告已切换的版本和启动错误。`--no-restart` 仅为备选设计。
+6. 等待时 Ctrl+C、超时、管道断开、CLI 异常退出或插件卸载都要释放保持并清理监听器。插件缺失、协议不兼容、状态不确定或持久化失败时明确报错，禁止静默降级为 `kill`。保留日志诊断能力。
+
+### 原型验收
+
+先用隔离 profile 和假 Host 验证管道断连恢复、错误实例、过期通知、多个 Agent、等待期间的新消息、取消和重启失败。再核对目标 Windows Desktop 随附版本是否实际开放 [Agent 生命周期与步骤钩子](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/core.md)、[作业查询](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/jobs.md) 和 [会话持久化](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/persistence.md) 接口。验证前不要依赖上游开发分支的接口，也不要将本节写入已发布功能列表。
