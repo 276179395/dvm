@@ -93,3 +93,30 @@ cargo build --release
 - 假 Desktop 测试要同时验证进程、链接和文件内容。冻结后注入活动的测试还要确认假进程恢复执行。失败测试应检查临时路径清理、备份和原目录内容。
 - 交叉编译与 Clippy 不能证明 Windows API 行为。无法在 Windows 实测时，明确列出已执行项目和待验证项目，不得把交叉检查报告为实机通过。
 - 提交前核对 README 与本文件的行为、命令和限制一致，确认未引入真实 profile 访问、未遗留测试链接，且分支范围正确。
+
+### Windows 发布
+
+推送 `main` 或手动运行 `.github/workflows/windows.yml` 会在 Windows x64 上检查、测试、构建并生成构建附件。发布前同步修改 `Cargo.toml` 与 `Cargo.lock` 中 dvm 的版本号，确认目标提交的 Windows 检查通过后，再推送对应的附注标签（例如 `v0.1.1`）。标签附注用作发布说明，只列已交付内容。推送版本标签会重新校验版本并构建，通过后自动创建 GitHub Release，上传 `dvm.exe` 和 `dvm.exe.sha256`。发布后核对附件与摘要。
+
+## 7. 待实现：Desktop 协作插件、连接桥与切换后重启
+
+**以下仅为设计草案，v0.1.1 未实现。** 当前 `use` 仍按第 4、5 节重放磁盘日志、停止 Desktop 和切换链接，用户手动重开。下列消息、插件名和命令均不能作为现有接口使用。
+
+### 安装和分工
+
+- 拟通过官方 Desktop profile 插件机制安装 `dvm-bridge`。首次接管时检查兼容性，完全退出 Desktop 后安装，下次启动加载。克隆后核对插件能否独立加载，已有版本提供单独安装和移除途径。不注入进程，不改 DSH 安装目录。
+- Rust CLI 持有版本库锁，负责目标预检、进程身份验证、超时和取消、停止进程、切换与回滚。插件只观察和短暂保持 Agent 的执行边界，不改版本目录、不结束进程。
+- 连接桥拟使用仅限当前用户的 Windows 命名管道。握手核对协议版本、Host 进程身份及所属 Desktop 树、`DSH_HOME`、活动 profile 和请求 ID，拒绝错误实例或过期通知。插件随 Desktop 加载，仅在收到请求时启用等待逻辑，dvm 无需常驻。
+
+### 一次切换
+
+1. 用户执行 `dvm use NAME`，沿用目标预检和忙碌策略。已激活时无操作。`kill` 沿用外部终止路径。`safe` / `wait` 发送等待请求，提示“等待 Agent 到达安全点”或“等待当前任务完成”，显示“按 Ctrl+C 取消”。等待期间不再要求第二次确认。
+2. 插件先枚举已有 Agent，再持续跟踪创建、销毁和状态变化，避免漏掉子 Agent。检查所有相关会话的后台作业、无归属作业、两类 inbox 队列及已领取但尚未处理的消息。处理相互依赖时避免暂停被其他任务等待的 Agent。
+3. `safe` 候选钩子为异步 `agent/pre-step`，满足安全条件后暂缓下一步骤，空闲 Agent 也要覆盖。`wait` 观察 `agent/status`，在真正空闲时同步尝试 `runMaintenance()`，保持到本次请求结束。维护期间新消息仍能入队，不能只凭 `idle` 或单个 `turn/end` 放行。
+4. 条件满足后，验证会话写入已排空并发送 `READY` 唤醒 CLI，短暂保持执行边界。新活动使就绪失效时撤销通知，释放必要的保持并继续等待。CLI 复核请求、进程身份、取消和期限，随后停止原树、确认退出、切换并校验入口。不得把一次通知视为全局锁或事务性 checkpoint。
+5. 拟仅在本次 `use` 确实停止了原 Desktop 且切换成功后，使用已核实的启动路径重新打开。原本未运行则保持关闭。若切换失败，只有确认原入口已恢复才考虑重开原环境。启动失败应分别报告已切换的版本和启动错误。`--no-restart` 仅为备选设计。
+6. 等待时 Ctrl+C、超时、管道断开、CLI 异常退出或插件卸载都要释放保持并清理监听器。插件缺失、协议不兼容、状态不确定或持久化失败时明确报错，禁止静默降级为 `kill`。保留日志诊断能力。
+
+### 原型验收
+
+先用隔离 profile 和假 Host 验证管道断连恢复、错误实例、过期通知、多个 Agent、等待期间的新消息、取消和重启失败。再核对目标 Windows Desktop 随附版本是否实际开放 [Agent 生命周期与步骤钩子](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/core.md)、[作业查询](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/jobs.md) 和 [会话持久化](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/persistence.md) 接口。验证前不要依赖上游开发分支的接口，也不要将本节写入已发布功能列表。
