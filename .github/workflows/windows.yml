@@ -62,6 +62,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check dvm.exe.sha256
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq 'select(.object.type == "tag") | .object.sha')
+          test -n "$tag_sha"
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" |
+            jq -er --arg sha "$GITHUB_SHA" 'select(.object.sha == $sha) | .message' > release-notes.md
+          test -s release-notes.md
           gh release create "$GITHUB_REF_NAME" dvm.exe dvm.exe.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file release-notes.md \
             --title "dvm $GITHUB_REF_NAME"
