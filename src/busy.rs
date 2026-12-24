@@ -305,7 +305,7 @@ fn stop_with_finder(
                 tree.resume()?;
                 continue;
             }
-            let after_logs = monitor.scan(&paths.sessions, after.cutoff_ms());
+            let after_logs = monitor.rescan_frozen(&paths.sessions, after.cutoff_ms());
             let ready_now = if auto_idle {
                 idle_confirmed(&after_logs)
             } else {

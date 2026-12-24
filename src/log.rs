@@ -460,18 +460,6 @@ impl Cache {
         }
     }
 
-    fn reset(&mut self) {
-        self.offset = 0;
-        self.pending.clear();
-        self.line_buf.clear();
-        self.state = SessionState::default();
-        self.created = None;
-        self.modified = None;
-        self.file_id = None;
-        self.head.clear();
-        self.tail.clear();
-    }
-
     fn read_new(&mut self, path: &Path, len: u64) -> io::Result<()> {
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
@@ -676,9 +664,19 @@ impl LogMonitor {
         Self::default()
     }
 
-    /// Scan every log. Unchanged files cost a metadata lookup; appended bytes
-    /// are decoded incrementally.
+    /// Check the consumed edges even when timestamps coincide. Decode appends
+    /// incrementally during ordinary polling.
     pub fn scan(&mut self, sessions_root: &Path, cutoff_ms: i64) -> ScanSnapshot {
+        self.scan_logs(sessions_root, cutoff_ms, false)
+    }
+
+    /// Once the tree is frozen, replay even the middle of unchanged-looking
+    /// files. Keep prior state for detecting missing or emptied active logs.
+    pub fn rescan_frozen(&mut self, sessions_root: &Path, cutoff_ms: i64) -> ScanSnapshot {
+        self.scan_logs(sessions_root, cutoff_ms, true)
+    }
+
+    fn scan_logs(&mut self, sessions_root: &Path, cutoff_ms: i64, replay: bool) -> ScanSnapshot {
         let mut files = Vec::new();
         let mut warnings = Vec::new();
         collect_logs(sessions_root, &mut files, &mut warnings);
@@ -722,15 +720,11 @@ impl LogMonitor {
             let created = metadata.created().ok();
             let modified = metadata.modified().ok();
             let file_id = file_identity(path);
-            let metadata_changed =
-                cache.created != created || cache.modified != modified || cache.file_id != file_id;
-            // Same-size rewrites and rotations cannot be told apart from an
-            // unchanged file by length alone; when there is no new byte count
-            // to read, treat any metadata/identity change as a replacement.
-            let mut reset = cache.file_id != file_id
+            let mut reset = replay
+                || cache.file_id != file_id
                 || cache.created != created
                 || len < cache.offset
-                || (len == cache.offset && metadata_changed);
+                || (len == cache.offset && cache.modified != modified);
             if reset && len == 0 {
                 let prior = cache.state.live_work(
                     path,
@@ -747,7 +741,6 @@ impl LogMonitor {
             }
             if !reset
                 && cache.offset > 0
-                && (len != cache.offset || metadata_changed)
                 && (match cache.consumed_prefix_and_tail_match(path) {
                     Ok(matches) => !matches,
                     Err(e) => {
@@ -759,12 +752,21 @@ impl LogMonitor {
                 reset = true;
             }
             if reset {
-                cache.reset();
-            }
-            if len != cache.offset
+                let mut fresh = Cache::new(compressed);
+                if let Err(e) = fresh.read_new(path, len) {
+                    warnings.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+                if fresh.offset != len {
+                    warnings.push(format!("读取期间日志长度发生变化: {}", path.display()));
+                    continue;
+                }
+                *cache = fresh;
+            } else if len != cache.offset
                 && let Err(e) = cache.read_new(path, len)
             {
                 warnings.push(format!("{}: {e}", path.display()));
+                continue;
             }
             cache.created = created;
             cache.modified = modified;
@@ -1154,7 +1156,8 @@ mod tests {
         assert!(snap.work[0].open_turn.is_none());
         assert!(!snap.work[0].uncertain);
 
-        // Same-size replacement is detected through metadata/fingerprint.
+        // Reproduce a same-size rewrite within one filesystem timestamp tick.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
         let prefix = format!(
             "{}\n{}\n",
             json!({"type": "session", "version": 4, "id": "s3"}),
@@ -1165,9 +1168,41 @@ mod tests {
         let same = format!("{prefix}{}\n", " ".repeat(need - 1));
         assert_eq!(same.len(), new.len(), "fixture must keep the file size");
         fs::write(&path, &same).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
         let snap = monitor.scan(&root, 0);
-        assert!(snap.work[0].open_turn.is_some());
+        assert_eq!(snap.work[0].open_turn, Some(json!(2)));
         assert!(!snap.work[0].uncertain);
+    }
+
+    #[test]
+    fn frozen_replay_detects_a_middle_rewrite_and_remembers_missing_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.v4.jsonl");
+        let pad = " ".repeat(FINGERPRINT_BYTES + 1);
+        let job = ev("job/registered", 100, json!({"jobId":"j"})).to_string();
+        fs::write(&path, format!("{pad}{}{pad}\n", " ".repeat(job.len()))).unwrap();
+        let mut monitor = LogMonitor::new();
+        assert!(monitor.scan(dir.path(), 0).is_complete());
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, format!("{pad}{job}{pad}\n")).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let snap = monitor.rescan_frozen(dir.path(), 0);
+        assert_eq!(snap.totals().jobs, 1);
+        assert!(!snap.is_safe_point());
+        fs::write(&path, "").unwrap();
+        assert!(!monitor.rescan_frozen(dir.path(), 0).is_safe_point());
+        fs::remove_file(&path).unwrap();
+        assert!(!monitor.rescan_frozen(dir.path(), 0).is_safe_point());
     }
 
     #[test]
