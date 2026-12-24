@@ -411,3 +411,98 @@ fn busy_noninteractive_without_policy_fails_without_switching_or_killing() {
     );
     env.assert_uses("default");
 }
+
+#[test]
+fn active_name_case_and_inactive_clone_never_stop_desktop() {
+    let marker = format!("DVM_TEST_MARKER_CASE_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    assert!(env.run(&["use", "DEFAULT"]).status.success());
+    assert!(!env.run(&["remove", "DEFAULT", "--yes"]).status.success());
+    assert!(!env.run(&["rename", "DEFAULT", "other"]).status.success());
+    assert!(
+        env.run(&["create", "copy", "--from", "work"])
+            .status
+            .success()
+    );
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn deadline_beats_a_long_poll_even_if_work_finishes_late() {
+    let marker = format!("DVM_TEST_MARKER_TIMEOUT_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    append_busy(&path, now_ms());
+    let mut dvm = spawn_dvm(
+        &env,
+        &[
+            "use",
+            "work",
+            "--on-busy",
+            "wait",
+            "--timeout",
+            "1",
+            "--poll-ms",
+            "5000",
+        ],
+    );
+    // Anchor the delayed completion to the actual start of waiting.
+    let mut stderr = std::io::BufReader::new(dvm.stderr.take().unwrap());
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut first).unwrap();
+    assert!(first.contains("等待"), "{first}");
+    thread::sleep(Duration::from_millis(1400));
+    append_safe_point(&path, now_ms());
+    append_turn_end(&path, now_ms());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert!(!dvm.wait().unwrap().success());
+    assert!(rest.contains("超时"), "{rest}");
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn independent_desktops_are_not_stopped_even_with_kill() {
+    let marker = format!("DVM_TEST_MARKER_MULTIPLE_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut a = FakePid::spawn(&marker);
+    let mut b = FakePid::spawn(&marker);
+    let out = env.run(&["use", "work", "--on-busy", "kill"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("多个独立"), "{}", stderr(&out));
+    assert!(a.is_alive() && b.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn missing_tool_result_cannot_trigger_idle_auto_stop() {
+    let marker = format!("DVM_TEST_MARKER_RESULT_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    let path = session_path(&env);
+    let at = now_ms();
+    append_frame(
+        &path,
+        &[
+            json!({"type":"session","version":4,"id":"unfinished"}),
+            event(1, at, "turn/start", json!({"turn":1})),
+            event(2, at, "step/start", json!({"turn":1,"step":1})),
+            event(3, at, "tool/call", json!({"turn":1,"step":1,"callId":"c"})),
+        ],
+    );
+    append_frame(
+        &path,
+        &[
+            event(4, at, "step/end", json!({"turn":1,"step":1})),
+            event(5, at, "turn/end", json!({"turn":1})),
+        ],
+    );
+    let out = env.run(&["use", "work"]);
+    assert!(!out.status.success() && stderr(&out).contains("--on-busy"));
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}

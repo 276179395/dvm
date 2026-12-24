@@ -12,11 +12,11 @@ use crate::process::{DshFinder, DshSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BusyChoice {
-    /// End the desktop process tree immediately.
+    /// 立即结束 Desktop 进程树。
     Kill,
-    /// Wait until no foreground tool call or background job is in flight.
+    /// 等到没有在途工具调用、后台作业和排队消息，且日志状态确定。
     Safe,
-    /// Wait until all current turns, steps, jobs and pending inbox work are done.
+    /// 在 safe 的基础上，继续等所有回合和步骤结束。
     Wait,
 }
 
@@ -58,11 +58,11 @@ pub fn describe_work(t: WorkTotals) -> String {
     text
 }
 
-// SIGINT normally terminates the CLI. During the short interval in which the
-// DSH tree is suspended it must NOT terminate us (that would leave Desktop
-// frozen), so an armed handler only records the request and lets the loop
-// resume/kill deliberately. Outside that interval it keeps the default exit
-// behaviour, including during long profile copies.
+// SIGINT normally terminates the CLI. While an operation guard is armed,
+// including while the DSH tree is suspended or a profile operation may already
+// have mutated disk, the handler only records the request so the operation can
+// roll back or resume/kill deliberately. Outside guarded operations it keeps
+// the default exit behaviour.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static HANDLER_ARMED: AtomicBool = AtomicBool::new(false);
 static HANDLER_INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -82,11 +82,38 @@ fn install_interrupt_handler() -> Result<(), String> {
         .clone()
 }
 
-struct InterruptGuard;
+pub struct InterruptGuard {
+    armed: bool,
+}
+
+impl InterruptGuard {
+    /// Arm Ctrl+C handling without discarding an already pending request.
+    pub fn arm() -> Result<Self, String> {
+        install_interrupt_handler()?;
+        HANDLER_ARMED.store(true, Ordering::SeqCst);
+        Ok(Self { armed: true })
+    }
+
+    pub fn arm_fresh() -> Result<Self, String> {
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        Self::arm()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            Err(interrupted_error())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
-        HANDLER_ARMED.store(false, Ordering::SeqCst);
+        if self.armed {
+            HANDLER_ARMED.store(false, Ordering::SeqCst);
+            self.armed = false;
+        }
     }
 }
 
@@ -103,7 +130,9 @@ fn prompt_choice(snap: &DshSnapshot, logs: &ScanSnapshot) -> Result<BusyChoice, 
     eprintln!();
     eprintln!("切换 profile 必须先结束整个桌面端进程树。请选择：");
     eprintln!("  1) kill — 直接结束 DSH 及全部子进程，然后立即切换");
-    eprintln!("  2) safe — 等到没有在途工具调用、没有运行中后台任务的安全点，再结束并切换");
+    eprintln!(
+        "  2) safe — 等到没有在途工具调用、没有运行中后台任务和排队消息的安全点，再结束并切换"
+    );
     eprintln!("  3) wait — 等当前所有任务和后台作业完成，再结束并切换");
     eprintln!();
     if !io::stdin().is_terminal() {
@@ -112,32 +141,63 @@ fn prompt_choice(snap: &DshSnapshot, logs: &ScanSnapshot) -> Result<BusyChoice, 
                 .into(),
         );
     }
-    loop {
-        eprint!("请输入 1/2/3（或 kill/safe/wait）: ");
-        io::stderr().flush().ok();
-        let mut line = String::new();
-        let n = io::stdin()
-            .read_line(&mut line)
-            .map_err(|e| format!("无法读取选择: {e}"))?;
-        if n == 0 {
-            return Err("没有收到选择，已取消，profile 未改动".into());
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "1" | "kill" => return Ok(BusyChoice::Kill),
-            "2" | "safe" => return Ok(BusyChoice::Safe),
-            "3" | "wait" => return Ok(BusyChoice::Wait),
-            "" => continue,
-            _ => eprintln!("无效输入。请输入 1、2、3，或 kill、safe、wait。"),
-        }
+    eprint!("请输入 1/2/3（或 kill/safe/wait）: ");
+    io::stderr().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("无法读取选择: {e}"))?;
+    parse_choice(&line)
+}
+
+fn parse_choice(line: &str) -> Result<BusyChoice, String> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "1" | "kill" => Ok(BusyChoice::Kill),
+        "2" | "safe" => Ok(BusyChoice::Safe),
+        "3" | "wait" => Ok(BusyChoice::Wait),
+        _ => Err(
+            "未收到有效选择，已取消，profile 未改动。请输入 1、2、3 或 kill、safe、wait。".into(),
+        ),
     }
+}
+
+fn wait_deadline(choice: BusyChoice, timeout: Option<u64>) -> Result<Option<Instant>, String> {
+    if choice == BusyChoice::Kill {
+        return Ok(None);
+    }
+    timeout
+        .map(|s| {
+            Instant::now()
+                .checked_add(Duration::from_secs(s))
+                .ok_or_else(|| "--timeout 过大，请缩短等待时间".to_string())
+        })
+        .transpose()
+}
+
+fn check_wait(deadline: Option<Instant>) -> Result<(), String> {
+    if INTERRUPTED.load(Ordering::SeqCst) {
+        return Err(interrupted_error());
+    }
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err("等待超时，未结束 Desktop，profile 未改动。".into());
+    }
+    Ok(())
 }
 
 /// Make sure no managed DSH Desktop process is using the profile. A running
 /// desktop with no live work is stopped without prompting; a desktop with live
 /// work follows `--on-busy` or the interactive choice.
 pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopReport, String> {
-    let mut finder = DshFinder::new().map_err(|e| format!("无法枚举进程: {e}"))?;
-    let initial_proc = finder.scan();
+    stop_with_finder(paths, opts, &DshFinder::new(), || {})
+}
+
+fn stop_with_finder(
+    paths: &Paths,
+    opts: &StopOptions,
+    finder: &DshFinder,
+    mut after_freeze: impl FnMut(),
+) -> Result<StopReport, String> {
+    let initial_proc = finder.scan()?;
     if !initial_proc.is_running() {
         return Ok(StopReport {
             was_running: false,
@@ -155,92 +215,109 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
         );
     }
 
+    initial_proc.validate_for_stop(&initial_proc)?;
     let mut monitor = LogMonitor::new();
     let logs = monitor.scan(&paths.sessions, initial_proc.cutoff_ms());
-    let clean_idle = !logs.has_live_work() && logs.is_safe_point();
-    let choice = if clean_idle && logs.is_complete() {
-        // No live work. Stop the idle desktop without bothering the user.
-        None
-    } else if let Some(c) = opts.on_busy {
-        Some(c)
-    } else {
-        Some(prompt_choice(&initial_proc, &logs)?)
-    };
+    fn idle_confirmed(state: &ScanSnapshot) -> bool {
+        !state.has_live_work() && state.is_safe_point() && state.is_complete()
+    }
 
-    let choice = choice.unwrap_or(BusyChoice::Kill);
-    install_interrupt_handler()?;
-    INTERRUPTED.store(false, Ordering::SeqCst);
-    HANDLER_ARMED.store(true, Ordering::SeqCst);
-    let _interrupt_guard = InterruptGuard;
-    let started = Instant::now();
-    let deadline = opts
-        .timeout_seconds
-        .map(|s| started + Duration::from_secs(s));
+    let mut auto_idle = idle_confirmed(&logs);
+    let choice = if auto_idle {
+        // No live work. Stop the idle desktop without bothering the user.
+        opts.on_busy.unwrap_or(BusyChoice::Kill)
+    } else if let Some(c) = opts.on_busy {
+        c
+    } else {
+        prompt_choice(&initial_proc, &logs)?
+    };
+    let _interrupt_guard = InterruptGuard::arm_fresh()?;
+    let deadline = wait_deadline(choice, opts.timeout_seconds)?;
     let poll = Duration::from_millis(opts.poll_ms.clamp(20, 5_000));
     let mut last_status = Instant::now() - Duration::from_secs(10);
     let mut announced_wait = false;
 
+    let mut retries = 0;
     loop {
-        if INTERRUPTED.load(Ordering::SeqCst) {
-            return Err(interrupted_error());
-        }
-        let current = finder.scan();
+        check_wait(deadline)?;
+        let current = finder.scan()?;
+        check_wait(deadline)?;
+        current.validate_for_stop(&initial_proc)?;
         if !current.is_running() {
             return Ok(StopReport {
                 was_running: true,
-                choice: if clean_idle { None } else { Some(choice) },
+                choice: if auto_idle { None } else { Some(choice) },
                 pids_stopped: 0,
                 exited_on_own: true,
-                idle_auto_stop: clean_idle,
+                idle_auto_stop: auto_idle,
             });
         }
         let state = monitor.scan(&paths.sessions, current.cutoff_ms());
+        if auto_idle && !idle_confirmed(&state) {
+            // Only an explicit --on-busy permits stopping a non-idle Desktop
+            // after the initial idle check turned out to be stale.
+            if opts.on_busy.is_none() {
+                return Err(
+                    "检测到 DSH Desktop 出现新的活动或状态不确定；为避免在未确认空闲时结束桌面端，profile 未改动。请重试，或用 --on-busy 明确指定处理方式"
+                        .into(),
+                );
+            }
+            auto_idle = false;
+        }
         let quick_ready = match choice {
+            _ if auto_idle => idle_confirmed(&state),
             BusyChoice::Kill => true,
             BusyChoice::Safe => state.is_safe_point(),
             BusyChoice::Wait => state.is_complete(),
         };
 
         if quick_ready {
-            let mut frozen = finder.freeze_current()?;
-            let Some(tree) = frozen.as_mut() else {
-                // The tree exited between scan and freeze.
+            check_wait(deadline)?;
+            retries += 1;
+            if retries > 64 {
+                return Err("Desktop 进程树持续变化，未继续操作，请重试。".into());
+            }
+            let Some(mut tree) = finder.freeze_current(&current)? else {
                 continue;
             };
-            // Give a writer that was stopped mid-frame no chance to matter:
-            // while frozen, any incomplete frame stays incomplete and counts as
-            // uncertain, so we will not act on it.
-            thread::sleep(Duration::from_millis(60));
-            if INTERRUPTED.load(Ordering::SeqCst) {
+            after_freeze();
+            let remaining = deadline
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::MAX);
+            thread::sleep(Duration::from_millis(60).min(remaining));
+            check_wait(deadline).map_err(|e| tree.abort(&e))?;
+            let after = finder.scan().map_err(|e| tree.abort(&e))?;
+            after
+                .validate_for_stop(&initial_proc)
+                .map_err(|e| tree.abort(&e))?;
+            if !tree.covers(&after) {
+                // A missing frozen member could still be alive outside the
+                // detected tree. Do not silently retry with a smaller family.
+                if current.family.iter().any(|p| {
+                    !after
+                        .family
+                        .iter()
+                        .any(|other| other.pid == p.pid && other.creation_time == p.creation_time)
+                }) || (auto_idle && opts.on_busy.is_none())
+                {
+                    return Err(tree.abort("挂起后 Desktop 进程树发生变化，已取消操作，profile 未改动。请检查进程后重试。"));
+                }
                 tree.resume()?;
-                return Err(interrupted_error());
-            }
-            let after = finder.scan();
-            if !after.is_running() {
-                // Never signal pids that have already disappeared: Windows can
-                // reuse a pid immediately after the process exits.
-                tree.disarm();
-                return Ok(StopReport {
-                    was_running: true,
-                    choice: Some(choice),
-                    pids_stopped: 0,
-                    exited_on_own: true,
-                    idle_auto_stop: clean_idle,
-                });
+                continue;
             }
             let after_logs = monitor.scan(&paths.sessions, after.cutoff_ms());
-            let ready_now = tree.covers(&after)
-                && match choice {
+            let ready_now = if auto_idle {
+                idle_confirmed(&after_logs)
+            } else {
+                match choice {
                     BusyChoice::Kill => true,
                     BusyChoice::Safe => after_logs.is_safe_point(),
                     BusyChoice::Wait => after_logs.is_complete(),
-                };
-            if ready_now {
-                if INTERRUPTED.load(Ordering::SeqCst) {
-                    tree.resume()?;
-                    return Err(interrupted_error());
                 }
+            };
+            if ready_now {
                 let pid_count = tree.pids().len();
+                check_wait(deadline).map_err(|e| tree.abort(&e))?;
                 let failures = tree.kill();
                 if !failures.is_empty() {
                     let detail = failures
@@ -248,17 +325,22 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
                         .map(|(pid, e)| format!("{pid}: {e}"))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let _ = tree.resume();
-                    return Err(format!(
-                        "无法结束部分 DSH 进程（{detail}）；桌面端已恢复，profile 未改动"
-                    ));
+                    let resume = tree.resume();
+                    return Err(match resume {
+                        Ok(()) => format!(
+                            "无法结束部分 DSH 进程（{detail}）；仅恢复了未终止的进程，其他进程可能已经退出，请检查并重启 Desktop。profile 未改动"
+                        ),
+                        Err(e) => format!(
+                            "无法结束部分 DSH 进程（{detail}）；部分进程可能已经退出，剩余进程恢复失败: {e}；profile 未改动"
+                        ),
+                    });
                 }
-                if !finder.wait_pids_gone(tree.pids(), Duration::from_secs(8)) {
+                if !finder.wait_tree_gone(&tree, Duration::from_secs(8)) {
                     return Err(
                         "已向 DSH 进程树发出结束请求，但仍有进程未退出；profile 未改动".into(),
                     );
                 }
-                let post = finder.scan();
+                let post = finder.scan()?;
                 if post.is_running() {
                     return Err("刚结束旧的 DSH 进程树后，又检测到新的 DSH Desktop 在运行；为安全起见未继续操作，请重试".into());
                 }
@@ -267,12 +349,27 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
                 }
                 return Ok(StopReport {
                     was_running: true,
-                    choice: if clean_idle { None } else { Some(choice) },
+                    choice: if auto_idle { None } else { Some(choice) },
                     pids_stopped: pid_count,
                     exited_on_own: false,
-                    idle_auto_stop: clean_idle,
+                    idle_auto_stop: auto_idle,
                 });
             }
+            if auto_idle {
+                tree.resume()?;
+                if INTERRUPTED.load(Ordering::SeqCst) {
+                    return Err(interrupted_error());
+                }
+                if opts.on_busy.is_none() {
+                    return Err(
+                        "挂起后检测到 DSH Desktop 出现新的活动或状态不确定；为避免在未确认空闲时结束桌面端，已恢复桌面端，profile 未改动"
+                            .into(),
+                    );
+                }
+                auto_idle = false;
+                continue;
+            }
+            retries = 0;
             // Not at the requested state after all. Let the agent continue.
             tree.resume()?;
             if INTERRUPTED.load(Ordering::SeqCst) {
@@ -280,21 +377,12 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
             }
         }
 
-        if let Some(deadline) = deadline
-            && Instant::now() >= deadline
-        {
-            let t = state.totals();
-            return Err(format!(
-                "等待超时（{} 秒）：DSH Desktop 仍在运行，profile 未改动。当前状态：{}",
-                opts.timeout_seconds.unwrap_or(0),
-                describe_work(t)
-            ));
-        }
+        check_wait(deadline)?;
         if !announced_wait {
             match choice {
                 BusyChoice::Kill => {}
                 BusyChoice::Safe => eprintln!(
-                    "等待安全点（无在途工具调用、无运行中后台任务）… 按 Ctrl+C 取消，profile 不会改变。"
+                    "等待安全点（无在途工具调用、无运行中后台任务和排队消息）… 按 Ctrl+C 取消，profile 不会改变。"
                 ),
                 BusyChoice::Wait => {
                     eprintln!("等待当前任务全部完成… 按 Ctrl+C 取消，profile 不会改变。")
@@ -307,6 +395,116 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
             eprintln!("仍在等待（{}）：{}", choice.label(), describe_work(t));
             last_status = Instant::now();
         }
-        thread::sleep(poll);
+        thread::sleep(deadline.map_or(poll, |end| {
+            poll.min(end.saturating_duration_since(Instant::now()))
+        }));
+    }
+}
+
+/// Re-check immediately before a mutating profile operation that no new
+/// Desktop process started after the earlier stop.
+pub fn ensure_desktop_not_restarted() -> Result<(), String> {
+    let finder = DshFinder::new();
+    let snap = finder.scan()?;
+    if snap.is_running() {
+        return Err(
+            "刚结束旧的 DSH 进程树后，又检测到新的 DSH Desktop 在运行；为安全起见未继续操作，请重试"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_choice_cancels_and_kill_has_no_deadline() {
+        assert!(parse_choice("").is_err());
+        assert!(parse_choice("4").is_err());
+        assert_eq!(parse_choice(" SAFE ").unwrap(), BusyChoice::Safe);
+        assert_eq!(
+            wait_deadline(BusyChoice::Kill, Some(u64::MAX)).unwrap(),
+            None
+        );
+        assert!(check_wait(Some(Instant::now())).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn activity_after_freeze_resumes_fake_desktop() {
+        use std::fs;
+        use std::process::{Child, Command, Stdio};
+        struct Fake(Child);
+        impl Drop for Fake {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let paths = Paths {
+            dsh_home: home.to_owned(),
+            profile: home.join("profiles/desktop"),
+            versions: home.join("dvm/versions"),
+            lock_file: home.join("dvm/lock"),
+            sessions: home.join("sessions"),
+        };
+        fs::create_dir(&paths.sessions).unwrap();
+        let log = paths.sessions.join("session.v4.jsonl");
+        fs::write(
+            &log,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","id":"test","version":4})
+            ),
+        )
+        .unwrap();
+        let marker = format!("DVM_FROZEN_TEST_{}", std::process::id());
+        let finder = DshFinder::for_test(marker.clone());
+        let script = format!(
+            "[IO.File]::WriteAllText('ready','ok'); while (-not [IO.File]::Exists('request')) {{ Start-Sleep -Milliseconds 50 }}; [IO.File]::WriteAllText('resumed','ok'); Start-Sleep -Seconds 60 # {marker}"
+        );
+        let mut fake = Fake(
+            Command::new("powershell.exe")
+                .current_dir(home)
+                .env("DSH_HOME", home)
+                .env("DVM_DSH_CMDLINE_MARKER", &marker)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let wait_for_file = |name: &str| {
+            let heartbeat = home.join(name);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !heartbeat.exists() {
+                assert!(Instant::now() < until, "fake Desktop did not run");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for_file("ready");
+        let opts = StopOptions {
+            on_busy: None,
+            timeout_seconds: None,
+            poll_ms: 50,
+        };
+        let err = stop_with_finder(&paths, &opts, &finder, || {
+            fs::write(home.join("request"), "ok").unwrap();
+            let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+            let event = serde_json::json!({
+                "type": "turn/start",
+                "time": crate::util::now_ms(),
+                "data": {"turn": 1}
+            });
+            writeln!(f, "{event}").unwrap();
+        })
+        .unwrap_err();
+        assert!(err.contains("挂起后"), "{err}");
+        assert!(fake.0.try_wait().unwrap().is_none());
+        wait_for_file("resumed");
     }
 }

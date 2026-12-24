@@ -12,14 +12,17 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::busy::{BusyChoice, StopOptions, StopReport, describe_work, ensure_desktop_stopped};
+use crate::busy::{
+    BusyChoice, InterruptGuard, StopOptions, StopReport, describe_work,
+    ensure_desktop_not_restarted, ensure_desktop_stopped,
+};
 use crate::link::{LinkState, inspect};
 use crate::log::LogMonitor;
-use crate::paths::{Paths, StoreLock, canonical_or_absolute, print_paths};
+use crate::paths::{Paths, StoreLock, is_path_within, print_paths};
 use crate::process::DshFinder;
 use crate::store::{
     CurrentProfile, adopt_current, create_version, current_profile, list_versions, remove_version,
-    rename_version, switch_to, version_exists,
+    rename_version, switch_to, version_exists, version_occupied,
 };
 use crate::util::{display_path, validate_name};
 
@@ -28,7 +31,7 @@ use crate::util::{display_path, validate_name};
     name = "dvm",
     version,
     about = "DeepSeek Harness Desktop profile 版本切换器",
-    long_about = "dvm 用 NTFS 目录连接（junction，非 Windows 上是目录符号链接）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。"
+    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -156,6 +159,11 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
             "版本 '{name}' 已存在；如需使用它请运行 dvm use {name}"
         ));
     }
+    if version_occupied(paths, name)? {
+        return Err(format!(
+            "版本 '{name}' 的目标路径已被占用（存在非受管条目）；请先清理该路径或换一个名字"
+        ));
+    }
     match inspect(&paths.profile).map_err(|e| e.to_string())? {
         LinkState::Missing => {
             return Err(format!(
@@ -171,7 +179,13 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     }
     let report = ensure_desktop_stopped(paths, &stop.options())?;
     announce_stop(&report);
-    let outcome = adopt_current(paths, name)?;
+    let interrupt = InterruptGuard::arm()?;
+    interrupt.check()?;
+    let outcome = adopt_current(paths, name, || {
+        interrupt.check()?;
+        ensure_desktop_not_restarted()?;
+        interrupt.check()
+    })?;
     if outcome.moved {
         println!(
             "已接管 desktop profile，并保存为版本 '{name}'（原目录移动到版本库，原位置现在是目录链接）。"
@@ -204,7 +218,7 @@ fn preflight_use(paths: &Paths, name: &str) -> Result<bool, String> {
         });
     }
     match current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))? {
-        CurrentProfile::Managed(active) if active == name => return Ok(true),
+        current if current.is_active(name) => return Ok(true),
         CurrentProfile::UnmanagedDir => {
             return Err("desktop profile 仍是未被管理的真实目录；请先运行 dvm init [名字]".into());
         }
@@ -227,7 +241,13 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     }
     let report = ensure_desktop_stopped(paths, &stop.options())?;
     announce_stop(&report);
-    let outcome = switch_to(paths, name)?;
+    let interrupt = InterruptGuard::arm()?;
+    interrupt.check()?;
+    let outcome = switch_to(paths, name, || {
+        interrupt.check()?;
+        ensure_desktop_not_restarted()?;
+        interrupt.check()
+    })?;
     println!(
         "已将 desktop profile 从“{}”切换到“{name}”。",
         outcome.previous.describe()
@@ -256,6 +276,11 @@ fn cmd_create(
     if version_exists(paths, name) {
         return Err(format!("版本 '{name}' 已存在"));
     }
+    if version_occupied(paths, name)? {
+        return Err(format!(
+            "版本 '{name}' 的目标路径已被占用（存在非受管条目）；请先清理该路径或换一个名字"
+        ));
+    }
     let source: PathBuf = match from {
         Some(raw) => {
             if validate_name(raw).is_ok() && version_exists(paths, raw) {
@@ -277,9 +302,7 @@ fn cmd_create(
     // Reading a profile being used by a live Desktop is not a consistent
     // snapshot (plugin files can change), so stop it first when the source is
     // the active desktop tree. An inactive version can be cloned while DSH runs.
-    let active_dir = canonical_or_absolute(&paths.profile);
-    let source_dir = canonical_or_absolute(&source);
-    let source_is_active = source_dir == active_dir || source_dir.starts_with(&active_dir);
+    let source_is_active = is_path_within(&source, &paths.profile);
     let report = if source_is_active {
         let report = ensure_desktop_stopped(paths, &stop.options())?;
         announce_stop(&report);
@@ -295,7 +318,15 @@ fn cmd_create(
     };
 
     println!("正在复制 {} -> 版本 '{name}'…", display_path(&source));
-    let stats = create_version(paths, name, &source)?;
+    let interrupt = InterruptGuard::arm()?;
+    interrupt.check()?;
+    let stats = create_version(paths, name, &source, || {
+        interrupt.check()?;
+        if source_is_active {
+            ensure_desktop_not_restarted()?;
+        }
+        interrupt.check()
+    })?;
     println!(
         "已创建版本 '{name}'：{} 个文件, {} 个目录, {} 个目录链接。",
         stats.files, stats.dirs, stats.dir_links
@@ -314,7 +345,7 @@ fn cmd_list(paths: &Paths) -> Result<(), String> {
         println!("还没有任何版本。运行 dvm init [名字] 接管当前 desktop profile。");
     } else {
         for name in &versions {
-            let current = active == CurrentProfile::Managed(name.clone());
+            let current = active.is_active(name);
             println!("{} {name}", if current { "*" } else { " " });
         }
     }
@@ -338,19 +369,19 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
     let versions = list_versions(paths).unwrap_or_default();
     println!("当前版本：{}", current.describe());
     println!("版本库版本数：{}", versions.len());
-    if let CurrentProfile::Managed(active) = &current {
-        if let LinkState::DirLink(target) = inspect(&paths.profile).map_err(|e| e.to_string())? {
-            println!(
-                "链接目标：{}",
-                display_path(&path_from_link(&paths.profile, &target))
-            );
-        }
-        let _ = active;
+    if matches!(current, CurrentProfile::Managed(_))
+        && let LinkState::DirLink(target) = inspect(&paths.profile).map_err(|e| e.to_string())?
+    {
+        println!(
+            "链接目标：{}",
+            display_path(&path_from_link(&paths.profile, &target))
+        );
     }
 
-    let mut finder = DshFinder::new().map_err(|e| format!("无法枚举进程: {e}"))?;
-    let snap = finder.scan();
+    let finder = DshFinder::new();
     println!();
+    println!("进程识别方式：{}", finder.mode_description());
+    let snap = finder.scan()?;
     if !snap.is_running() {
         println!("DSH Desktop：未检测到运行中的进程。");
         return Ok(());
@@ -360,7 +391,9 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         snap.describe_roots(),
         snap.family.len()
     );
-    println!("进程识别方式：{}", finder.mode_description());
+    if snap.roots.len() > 1 {
+        println!("注意：检测到多个独立的 Desktop 进程树，停止操作将被拒绝。");
+    }
     if finder.is_inside_dsh(&snap) {
         println!(
             "注意：当前 dvm 自身就在这个 DSH 进程树内；dvm use/create 会拒绝在这里结束 Desktop。"
@@ -443,6 +476,7 @@ fn cmd_rename(paths: &Paths, old: &str, new: &str) -> Result<(), String> {
     validate_name(old)?;
     validate_name(new)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
+    let _interrupt = InterruptGuard::arm()?;
     rename_version(paths, old, new)?;
     println!("已将版本 '{old}' 重命名为 '{new}'。");
     Ok(())
@@ -453,8 +487,9 @@ fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
     if !version_exists(paths, name) {
         return Err(format!("版本 '{name}' 不存在"));
     }
-    if let CurrentProfile::Managed(active) = current_profile(paths).map_err(|e| e.to_string())?
-        && active == name
+    if current_profile(paths)
+        .map_err(|e| e.to_string())?
+        .is_active(name)
     {
         return Err(format!("版本 '{name}' 正在使用中；请先切换到其他版本"));
     }
