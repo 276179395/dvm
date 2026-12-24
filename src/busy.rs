@@ -58,11 +58,11 @@ pub fn describe_work(t: WorkTotals) -> String {
     text
 }
 
-// SIGINT normally terminates the CLI. During the short interval in which the
-// DSH tree is suspended it must NOT terminate us (that would leave Desktop
-// frozen), so an armed handler only records the request and lets the loop
-// resume/kill deliberately. Outside that interval it keeps the default exit
-// behaviour, including during long profile copies.
+// SIGINT normally terminates the CLI. While an operation guard is armed,
+// including while the DSH tree is suspended or a profile operation may already
+// have mutated disk, the handler only records the request so the operation can
+// roll back or resume/kill deliberately. Outside guarded operations it keeps
+// the default exit behaviour.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static HANDLER_ARMED: AtomicBool = AtomicBool::new(false);
 static HANDLER_INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -82,11 +82,38 @@ fn install_interrupt_handler() -> Result<(), String> {
         .clone()
 }
 
-struct InterruptGuard;
+pub struct InterruptGuard {
+    armed: bool,
+}
+
+impl InterruptGuard {
+    /// Arm Ctrl+C handling without discarding an already pending request.
+    pub fn arm() -> Result<Self, String> {
+        install_interrupt_handler()?;
+        HANDLER_ARMED.store(true, Ordering::SeqCst);
+        Ok(Self { armed: true })
+    }
+
+    pub fn arm_fresh() -> Result<Self, String> {
+        INTERRUPTED.store(false, Ordering::SeqCst);
+        Self::arm()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            Err(interrupted_error())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
-        HANDLER_ARMED.store(false, Ordering::SeqCst);
+        if self.armed {
+            HANDLER_ARMED.store(false, Ordering::SeqCst);
+            self.armed = false;
+        }
     }
 }
 
@@ -157,21 +184,20 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
 
     let mut monitor = LogMonitor::new();
     let logs = monitor.scan(&paths.sessions, initial_proc.cutoff_ms());
-    let clean_idle = !logs.has_live_work() && logs.is_safe_point();
-    let choice = if clean_idle && logs.is_complete() {
-        // No live work. Stop the idle desktop without bothering the user.
-        None
-    } else if let Some(c) = opts.on_busy {
-        Some(c)
-    } else {
-        Some(prompt_choice(&initial_proc, &logs)?)
-    };
+    fn idle_confirmed(state: &ScanSnapshot) -> bool {
+        !state.has_live_work() && state.is_safe_point() && state.is_complete()
+    }
 
-    let choice = choice.unwrap_or(BusyChoice::Kill);
-    install_interrupt_handler()?;
-    INTERRUPTED.store(false, Ordering::SeqCst);
-    HANDLER_ARMED.store(true, Ordering::SeqCst);
-    let _interrupt_guard = InterruptGuard;
+    let mut auto_idle = idle_confirmed(&logs);
+    let choice = if auto_idle {
+        // No live work. Stop the idle desktop without bothering the user.
+        opts.on_busy.unwrap_or(BusyChoice::Kill)
+    } else if let Some(c) = opts.on_busy {
+        c
+    } else {
+        prompt_choice(&initial_proc, &logs)?
+    };
+    let _interrupt_guard = InterruptGuard::arm_fresh()?;
     let started = Instant::now();
     let deadline = opts
         .timeout_seconds
@@ -188,14 +214,26 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
         if !current.is_running() {
             return Ok(StopReport {
                 was_running: true,
-                choice: if clean_idle { None } else { Some(choice) },
+                choice: if auto_idle { None } else { Some(choice) },
                 pids_stopped: 0,
                 exited_on_own: true,
-                idle_auto_stop: clean_idle,
+                idle_auto_stop: auto_idle,
             });
         }
         let state = monitor.scan(&paths.sessions, current.cutoff_ms());
+        if auto_idle && !idle_confirmed(&state) {
+            // Only an explicit --on-busy permits stopping a non-idle Desktop
+            // after the initial idle check turned out to be stale.
+            if opts.on_busy.is_none() {
+                return Err(
+                    "检测到 DSH Desktop 出现新的活动或状态不确定；为避免在未确认空闲时结束桌面端，profile 未改动。请重试，或用 --on-busy 明确指定处理方式"
+                        .into(),
+                );
+            }
+            auto_idle = false;
+        }
         let quick_ready = match choice {
+            _ if auto_idle => idle_confirmed(&state),
             BusyChoice::Kill => true,
             BusyChoice::Safe => state.is_safe_point(),
             BusyChoice::Wait => state.is_complete(),
@@ -217,23 +255,27 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
             }
             let after = finder.scan();
             if !after.is_running() {
-                // Never signal pids that have already disappeared: Windows can
-                // reuse a pid immediately after the process exits.
-                tree.disarm();
+                // The tree left the detected snapshot while some suspended
+                // helper may still exist. Resume it instead of abandoning it.
+                tree.resume()?;
                 return Ok(StopReport {
                     was_running: true,
-                    choice: Some(choice),
+                    choice: if auto_idle { None } else { Some(choice) },
                     pids_stopped: 0,
                     exited_on_own: true,
-                    idle_auto_stop: clean_idle,
+                    idle_auto_stop: auto_idle,
                 });
             }
             let after_logs = monitor.scan(&paths.sessions, after.cutoff_ms());
             let ready_now = tree.covers(&after)
-                && match choice {
-                    BusyChoice::Kill => true,
-                    BusyChoice::Safe => after_logs.is_safe_point(),
-                    BusyChoice::Wait => after_logs.is_complete(),
+                && if auto_idle {
+                    idle_confirmed(&after_logs)
+                } else {
+                    match choice {
+                        BusyChoice::Kill => true,
+                        BusyChoice::Safe => after_logs.is_safe_point(),
+                        BusyChoice::Wait => after_logs.is_complete(),
+                    }
                 };
             if ready_now {
                 if INTERRUPTED.load(Ordering::SeqCst) {
@@ -248,12 +290,17 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
                         .map(|(pid, e)| format!("{pid}: {e}"))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let _ = tree.resume();
-                    return Err(format!(
-                        "无法结束部分 DSH 进程（{detail}）；桌面端已恢复，profile 未改动"
-                    ));
+                    let resume = tree.resume();
+                    return Err(match resume {
+                        Ok(()) => format!(
+                            "无法结束部分 DSH 进程（{detail}）；桌面端已恢复，profile 未改动"
+                        ),
+                        Err(e) => format!(
+                            "无法结束部分 DSH 进程（{detail}）；桌面端恢复失败: {e}；profile 未改动"
+                        ),
+                    });
                 }
-                if !finder.wait_pids_gone(tree.pids(), Duration::from_secs(8)) {
+                if !finder.wait_tree_gone(tree, Duration::from_secs(8)) {
                     return Err(
                         "已向 DSH 进程树发出结束请求，但仍有进程未退出；profile 未改动".into(),
                     );
@@ -267,11 +314,25 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
                 }
                 return Ok(StopReport {
                     was_running: true,
-                    choice: if clean_idle { None } else { Some(choice) },
+                    choice: if auto_idle { None } else { Some(choice) },
                     pids_stopped: pid_count,
                     exited_on_own: false,
-                    idle_auto_stop: clean_idle,
+                    idle_auto_stop: auto_idle,
                 });
+            }
+            if auto_idle {
+                tree.resume()?;
+                if INTERRUPTED.load(Ordering::SeqCst) {
+                    return Err(interrupted_error());
+                }
+                if opts.on_busy.is_none() {
+                    return Err(
+                        "挂起后检测到 DSH Desktop 出现新的活动或状态不确定；为避免在未确认空闲时结束桌面端，已恢复桌面端，profile 未改动"
+                            .into(),
+                    );
+                }
+                auto_idle = false;
+                continue;
             }
             // Not at the requested state after all. Let the agent continue.
             tree.resume()?;
@@ -309,4 +370,18 @@ pub fn ensure_desktop_stopped(paths: &Paths, opts: &StopOptions) -> Result<StopR
         }
         thread::sleep(poll);
     }
+}
+
+/// Re-check immediately before a mutating profile operation that no new
+/// Desktop process started after the earlier stop.
+pub fn ensure_desktop_not_restarted() -> Result<(), String> {
+    let mut finder = DshFinder::new().map_err(|e| format!("无法枚举进程: {e}"))?;
+    let snap = finder.scan();
+    if snap.is_running() {
+        return Err(
+            "刚结束旧的 DSH 进程树后，又检测到新的 DSH Desktop 在运行；为安全起见未继续操作，请重试"
+                .into(),
+        );
+    }
+    Ok(())
 }

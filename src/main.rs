@@ -15,14 +15,17 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::busy::{BusyChoice, StopOptions, StopReport, describe_work, ensure_desktop_stopped};
+use crate::busy::{
+    BusyChoice, InterruptGuard, StopOptions, StopReport, describe_work,
+    ensure_desktop_not_restarted, ensure_desktop_stopped,
+};
 use crate::link::{LinkState, inspect};
 use crate::log::LogMonitor;
-use crate::paths::{Paths, StoreLock, canonical_or_absolute, print_paths};
+use crate::paths::{Paths, StoreLock, is_path_within, print_paths};
 use crate::process::DshFinder;
 use crate::store::{
     CurrentProfile, adopt_current, create_version, current_profile, list_versions, remove_version,
-    rename_version, switch_to, version_exists,
+    rename_version, switch_to, version_exists, version_occupied,
 };
 use crate::util::{display_path, validate_name};
 
@@ -159,6 +162,11 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
             "版本 '{name}' 已存在；如需使用它请运行 dvm use {name}"
         ));
     }
+    if version_occupied(paths, name)? {
+        return Err(format!(
+            "版本 '{name}' 的目标路径已被占用（存在非受管条目）；请先清理该路径或换一个名字"
+        ));
+    }
     match inspect(&paths.profile).map_err(|e| e.to_string())? {
         LinkState::Missing => {
             return Err(format!(
@@ -174,7 +182,12 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     }
     let report = ensure_desktop_stopped(paths, &stop.options())?;
     announce_stop(&report);
-    let outcome = adopt_current(paths, name)?;
+    let interrupt = InterruptGuard::arm()?;
+    interrupt.check()?;
+    let outcome = adopt_current(paths, name, || {
+        interrupt.check()?;
+        ensure_desktop_not_restarted()
+    })?;
     if outcome.moved {
         println!(
             "已接管 desktop profile，并保存为版本 '{name}'（原目录移动到版本库，原位置现在是目录链接）。"
@@ -230,7 +243,12 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     }
     let report = ensure_desktop_stopped(paths, &stop.options())?;
     announce_stop(&report);
-    let outcome = switch_to(paths, name)?;
+    let interrupt = InterruptGuard::arm()?;
+    interrupt.check()?;
+    let outcome = switch_to(paths, name, || {
+        interrupt.check()?;
+        ensure_desktop_not_restarted()
+    })?;
     println!(
         "已将 desktop profile 从“{}”切换到“{name}”。",
         outcome.previous.describe()
@@ -259,6 +277,11 @@ fn cmd_create(
     if version_exists(paths, name) {
         return Err(format!("版本 '{name}' 已存在"));
     }
+    if version_occupied(paths, name)? {
+        return Err(format!(
+            "版本 '{name}' 的目标路径已被占用（存在非受管条目）；请先清理该路径或换一个名字"
+        ));
+    }
     let source: PathBuf = match from {
         Some(raw) => {
             if validate_name(raw).is_ok() && version_exists(paths, raw) {
@@ -280,9 +303,7 @@ fn cmd_create(
     // Reading a profile being used by a live Desktop is not a consistent
     // snapshot (plugin files can change), so stop it first when the source is
     // the active desktop tree. An inactive version can be cloned while DSH runs.
-    let active_dir = canonical_or_absolute(&paths.profile);
-    let source_dir = canonical_or_absolute(&source);
-    let source_is_active = source_dir == active_dir || source_dir.starts_with(&active_dir);
+    let source_is_active = is_path_within(&source, &paths.profile);
     let report = if source_is_active {
         let report = ensure_desktop_stopped(paths, &stop.options())?;
         announce_stop(&report);
@@ -298,7 +319,15 @@ fn cmd_create(
     };
 
     println!("正在复制 {} -> 版本 '{name}'…", display_path(&source));
-    let stats = create_version(paths, name, &source)?;
+    let interrupt = InterruptGuard::arm()?;
+    interrupt.check()?;
+    let stats = create_version(paths, name, &source, || {
+        interrupt.check()?;
+        if source_is_active {
+            ensure_desktop_not_restarted()?;
+        }
+        Ok(())
+    })?;
     println!(
         "已创建版本 '{name}'：{} 个文件, {} 个目录, {} 个目录链接。",
         stats.files, stats.dirs, stats.dir_links

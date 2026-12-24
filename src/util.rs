@@ -22,27 +22,25 @@ pub fn display_path(path: &Path) -> String {
 
 pub fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("profile name must not be empty".into());
+        return Err("版本名不能为空".into());
     }
     if name.len() > 80 {
-        return Err("profile name is too long (maximum 80 characters)".into());
+        return Err("版本名过长（最多 80 个字符）".into());
     }
     let mut chars = name.chars();
     let first = chars.next().unwrap();
     if !first.is_ascii_alphanumeric() {
         return Err(format!(
-            "invalid profile name '{name}': start with an ASCII letter or digit"
+            "无效的版本名 '{name}'：必须以 ASCII 字母或数字开头"
         ));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
         return Err(format!(
-            "invalid profile name '{name}': only ASCII letters, digits, '-', '_' and '.' are allowed"
+            "无效的版本名 '{name}'：只能包含 ASCII 字母、数字、'-'、'_' 和 '.'"
         ));
     }
     if name.ends_with('.') {
-        return Err(format!(
-            "invalid profile name '{name}': a name must not end with '.'"
-        ));
+        return Err(format!("无效的版本名 '{name}'：不能以 '.' 结尾"));
     }
     // These names are reserved by Windows, even with an extension.
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
@@ -51,9 +49,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&stem.as_str()) {
-        return Err(format!(
-            "invalid profile name '{name}': reserved on Windows"
-        ));
+        return Err(format!("无效的版本名 '{name}'：不能使用 Windows 保留名"));
     }
     Ok(())
 }

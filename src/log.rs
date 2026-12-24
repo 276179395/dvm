@@ -68,12 +68,9 @@ impl SessionState {
     fn apply(&mut self, event: &Value) {
         let Some(kind) = event.get("type").and_then(Value::as_str) else {
             self.problem
-                .get_or_insert_with(|| "session event has no string type".into());
+                .get_or_insert_with(|| "会话事件缺少字符串 type".into());
             return;
         };
-        let data = event.get("data").unwrap_or(&Value::Null);
-        let at = event.get("time").and_then(Value::as_i64).unwrap_or(0);
-        let seq = event.get("seq").and_then(Value::as_u64);
         if kind == "session" {
             if let Some(id) = event.get("id").and_then(Value::as_str) {
                 self.session_id = Some(id.to_string());
@@ -81,12 +78,23 @@ impl SessionState {
             return;
         }
         self.last_type = Some(kind.to_string());
+        let Some(at) = event.get("time").and_then(Value::as_i64) else {
+            self.problem
+                .get_or_insert_with(|| format!("会话事件 '{kind}' 缺少整数 time"));
+            return;
+        };
+        let data = event.get("data").unwrap_or(&Value::Null);
+        let seq = event.get("seq").and_then(Value::as_u64);
         if seq.is_some() {
             self.last_seq = seq;
         }
         match kind {
             "turn/start" => {
-                let turn = data.get("turn").cloned().unwrap_or(Value::Null);
+                let Some(turn) = data.get("turn").cloned() else {
+                    self.problem
+                        .get_or_insert_with(|| "turn/start 缺少 turn 字段".into());
+                    return;
+                };
                 if let Some(open) = &self.step
                     && open.turn != turn
                 {
@@ -101,21 +109,25 @@ impl SessionState {
                 });
             }
             "turn/end" => {
-                let ended = data.get("turn");
-                let matches = match (&self.turn, ended) {
-                    (Some(open), Some(ended)) => &open.turn == ended,
-                    (_, None) => true,
-                    _ => false,
+                let Some(ended) = data.get("turn") else {
+                    self.problem
+                        .get_or_insert_with(|| "turn/end 缺少 turn 字段".into());
+                    return;
                 };
-                if matches {
+                if self.turn.as_ref().is_some_and(|open| &open.turn == ended) {
                     self.turn = None;
                     self.step = None;
                     self.calls.clear();
                 }
             }
             "step/start" => {
-                let turn = data.get("turn").cloned().unwrap_or(Value::Null);
-                let step = data.get("step").cloned().unwrap_or(Value::Null);
+                let (Some(turn), Some(step)) =
+                    (data.get("turn").cloned(), data.get("step").cloned())
+                else {
+                    self.problem
+                        .get_or_insert_with(|| "step/start 缺少 turn 或 step 字段".into());
+                    return;
+                };
                 // A new step proves the previous one is no longer executing.
                 self.calls
                     .retain(|_, call| call.turn == turn && call.step == step);
@@ -126,35 +138,51 @@ impl SessionState {
                 });
             }
             "step/end" => {
-                self.calls.retain(|_, call| {
-                    !(data.get("turn").is_none_or(|t| t == &call.turn)
-                        && data.get("step").is_none_or(|s| s == &call.step))
-                });
-                let ends = self.step.as_ref().is_some_and(|open| {
-                    data.get("turn").is_none_or(|t| t == &open.turn)
-                        && data.get("step").is_none_or(|s| s == &open.step)
-                });
+                let (Some(turn), Some(step)) = (data.get("turn"), data.get("step")) else {
+                    self.problem
+                        .get_or_insert_with(|| "step/end 缺少 turn 或 step 字段".into());
+                    return;
+                };
+                self.calls
+                    .retain(|_, call| !(&call.turn == turn && &call.step == step));
+                let ends = self
+                    .step
+                    .as_ref()
+                    .is_some_and(|open| &open.turn == turn && &open.step == step);
                 if ends {
                     self.step = None;
                 }
             }
             "job/registered" => {
-                if let Some(id) = data.get("jobId").and_then(Value::as_str) {
-                    self.jobs
-                        .insert(id.to_string(), JobMark { registered_at: at });
-                }
+                let Some(id) = data.get("jobId").and_then(Value::as_str) else {
+                    self.problem
+                        .get_or_insert_with(|| "job/registered 缺少 jobId 字段".into());
+                    return;
+                };
+                self.jobs
+                    .insert(id.to_string(), JobMark { registered_at: at });
             }
             "job/settled" => {
-                if let Some(id) = data.get("jobId").and_then(Value::as_str) {
-                    self.jobs.remove(id);
-                }
+                let Some(id) = data.get("jobId").and_then(Value::as_str) else {
+                    self.problem
+                        .get_or_insert_with(|| "job/settled 缺少 jobId 字段".into());
+                    return;
+                };
+                self.jobs.remove(id);
             }
             "tool/call" => {
-                let id = data
-                    .get("callId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("#seq-{}", self.last_seq.unwrap_or(0)));
+                let id = match data.get("callId").and_then(Value::as_str) {
+                    Some(id) => id.to_string(),
+                    None => match seq.or(self.last_seq) {
+                        Some(seq) => format!("#seq-{seq}"),
+                        None => {
+                            self.problem.get_or_insert_with(|| {
+                                "tool/call 缺少 callId，且事件没有可用 seq".into()
+                            });
+                            return;
+                        }
+                    },
+                };
                 self.calls.insert(
                     id,
                     CallMark {
@@ -165,28 +193,60 @@ impl SessionState {
                 );
             }
             "tool/result" => {
-                let id = data
+                let Some(id) = data
                     .get("message")
                     .and_then(|m| m.get("toolCallId"))
                     .and_then(Value::as_str)
-                    .or_else(|| data.get("toolCallId").and_then(Value::as_str));
-                if let Some(id) = id {
-                    self.calls.remove(id);
-                }
+                    .or_else(|| data.get("toolCallId").and_then(Value::as_str))
+                else {
+                    self.problem
+                        .get_or_insert_with(|| "tool/result 缺少 toolCallId 字段".into());
+                    return;
+                };
+                self.calls.remove(id);
             }
             "agent/inbox/spliced" => {
                 let Some(target) = data.get("target").and_then(Value::as_str) else {
+                    self.problem
+                        .get_or_insert_with(|| "agent/inbox/spliced 缺少 target 字段".into());
                     return;
                 };
-                let start = data.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let removed = data
-                    .get("removedCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize;
-                let inserted = data
-                    .get("inserted")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
+                let start = match data.get("start") {
+                    None => 0usize,
+                    Some(v) => match v.as_u64() {
+                        Some(n) => n as usize,
+                        None => {
+                            self.problem.get_or_insert_with(|| {
+                                "agent/inbox/spliced 的 start 不是非负整数".into()
+                            });
+                            return;
+                        }
+                    },
+                };
+                let removed = match data.get("removedCount") {
+                    None => 0usize,
+                    Some(v) => match v.as_u64() {
+                        Some(n) => n as usize,
+                        None => {
+                            self.problem.get_or_insert_with(|| {
+                                "agent/inbox/spliced 的 removedCount 不是非负整数".into()
+                            });
+                            return;
+                        }
+                    },
+                };
+                let inserted = match data.get("inserted") {
+                    None => 0usize,
+                    Some(v) => match v.as_array() {
+                        Some(items) => items.len(),
+                        None => {
+                            self.problem.get_or_insert_with(|| {
+                                "agent/inbox/spliced 的 inserted 不是数组".into()
+                            });
+                            return;
+                        }
+                    },
+                };
                 let queue = self.queues.entry(target.to_string()).or_default();
                 let start = start.min(queue.len());
                 let end = start.saturating_add(removed).min(queue.len());
@@ -195,7 +255,10 @@ impl SessionState {
                     queue.insert(start + i, QueueItem { at });
                 }
             }
-            _ => {}
+            other => {
+                self.problem
+                    .get_or_insert_with(|| format!("无法识别的会话事件类型 '{other}'"));
+            }
         }
     }
 
@@ -360,6 +423,11 @@ struct Cache {
     line_buf: Vec<u8>,
     state: SessionState,
     compressed: bool,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    file_id: Option<(u32, u64)>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
 }
 
 impl Cache {
@@ -370,6 +438,11 @@ impl Cache {
             line_buf: Vec::new(),
             state: SessionState::default(),
             compressed,
+            created: None,
+            modified: None,
+            file_id: None,
+            head: Vec::new(),
+            tail: Vec::new(),
         }
     }
 
@@ -378,6 +451,11 @@ impl Cache {
         self.pending.clear();
         self.line_buf.clear();
         self.state = SessionState::default();
+        self.created = None;
+        self.modified = None;
+        self.file_id = None;
+        self.head.clear();
+        self.tail.clear();
     }
 
     fn read_new(&mut self, path: &Path, len: u64) -> io::Result<()> {
@@ -390,6 +468,21 @@ impl Cache {
             return Ok(());
         }
         self.offset += buf.len() as u64;
+        if self.head.len() < FINGERPRINT_BYTES {
+            let take = (FINGERPRINT_BYTES - self.head.len()).min(buf.len());
+            self.head.extend_from_slice(&buf[..take]);
+        }
+        if buf.len() >= FINGERPRINT_BYTES {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&buf[buf.len() - FINGERPRINT_BYTES..]);
+        } else {
+            self.tail.extend_from_slice(&buf);
+            if self.tail.len() > FINGERPRINT_BYTES {
+                let drop = self.tail.len() - FINGERPRINT_BYTES;
+                self.tail.drain(..drop);
+            }
+        }
         if self.compressed {
             self.pending.extend_from_slice(&buf);
             self.drain_frames();
@@ -398,6 +491,35 @@ impl Cache {
             self.drain_lines();
         }
         Ok(())
+    }
+
+    fn consumed_prefix_and_tail_match(&self, path: &Path) -> io::Result<bool> {
+        if self.offset == 0 {
+            return Ok(true);
+        }
+        let mut file = File::open(path)?;
+        if !self.head.is_empty() {
+            let mut got = vec![0u8; self.head.len()];
+            match file.read_exact(&mut got) {
+                Ok(()) if got == self.head => {}
+                Ok(()) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        if !self.tail.is_empty() {
+            file.seek(SeekFrom::Start(
+                self.offset.saturating_sub(self.tail.len() as u64),
+            ))?;
+            let mut got = vec![0u8; self.tail.len()];
+            match file.read_exact(&mut got) {
+                Ok(()) if got == self.tail => {}
+                Ok(()) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
     }
 
     fn drain_frames(&mut self) {
@@ -456,6 +578,50 @@ impl Cache {
             }
         }
     }
+}
+
+const FINGERPRINT_BYTES: usize = 64;
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u32, u64)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = fs::File::open(path).ok()?;
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+    Some((info.volume_serial_number, index))
+}
+
+#[cfg(not(windows))]
+fn file_identity(_path: &Path) -> Option<(u32, u64)> {
+    None
 }
 
 fn trim_ascii(mut b: &[u8]) -> &[u8] {
@@ -521,7 +687,29 @@ impl LogMonitor {
                 }
             };
             let len = metadata.len();
-            if len < cache.offset {
+            let created = metadata.created().ok();
+            let modified = metadata.modified().ok();
+            let file_id = file_identity(path);
+            let metadata_changed =
+                cache.created != created || cache.modified != modified || cache.file_id != file_id;
+            // Same-size rewrites and rotations cannot be told apart from an
+            // unchanged file by length alone; when there is no new byte count
+            // to read, treat any metadata/identity change as a replacement.
+            let mut reset = len < cache.offset || (len == cache.offset && metadata_changed);
+            if !reset
+                && cache.offset > 0
+                && (len != cache.offset || metadata_changed)
+                && (match cache.consumed_prefix_and_tail_match(path) {
+                    Ok(matches) => !matches,
+                    Err(e) => {
+                        warnings.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
+                })
+            {
+                reset = true;
+            }
+            if reset {
                 cache.reset();
             }
             if len != cache.offset
@@ -529,6 +717,9 @@ impl LogMonitor {
             {
                 warnings.push(format!("{}: {e}", path.display()));
             }
+            cache.created = created;
+            cache.modified = modified;
+            cache.file_id = file_id;
             // Either an incomplete frame or a complete frame ending in a partial
             // JSON line means the parsed state is not yet trustworthy.
             let pending_bytes = cache.pending.len().saturating_add(cache.line_buf.len());
@@ -822,5 +1013,111 @@ mod tests {
         let snap = monitor.scan(&root, 0);
         assert!(!snap.work[0].uncertain);
         assert!(!snap.is_complete(), "the turn is still open");
+    }
+
+    #[test]
+    fn unknown_events_and_missing_fields_are_uncertain() {
+        let mut s = SessionState::default();
+        s.apply(&ev("future/event", 100, json!({})));
+        assert!(s.problem.is_some());
+        assert!(s.live_work(Path::new("x"), 0, 0).uncertain);
+
+        let mut missing_time = SessionState::default();
+        missing_time.apply(&json!({"type":"turn/start","data":{"turn":1}}));
+        assert!(missing_time.problem.is_some());
+        assert!(missing_time.live_work(Path::new("x"), 0, 0).uncertain);
+
+        let mut missing_job_id = SessionState::default();
+        missing_job_id.apply(&ev("job/registered", 100, json!({})));
+        assert!(missing_job_id.problem.is_some());
+        assert!(missing_job_id.live_work(Path::new("x"), 0, 0).uncertain);
+
+        let mut missing_turn_end = SessionState::default();
+        missing_turn_end.apply(&ev("turn/start", 100, json!({"turn": 1})));
+        missing_turn_end.apply(&ev("turn/end", 101, json!({})));
+        assert!(missing_turn_end.problem.is_some());
+        assert!(missing_turn_end.live_work(Path::new("x"), 0, 0).uncertain);
+        assert!(
+            missing_turn_end
+                .live_work(Path::new("x"), 0, 0)
+                .open_turn
+                .is_some()
+        );
+
+        let mut missing_step_end = SessionState::default();
+        missing_step_end.apply(&ev("turn/start", 100, json!({"turn": 1})));
+        missing_step_end.apply(&ev("step/start", 101, json!({"turn": 1, "step": 1})));
+        missing_step_end.apply(&ev("step/end", 102, json!({"turn": 1})));
+        assert!(missing_step_end.problem.is_some());
+        assert!(missing_step_end.live_work(Path::new("x"), 0, 0).uncertain);
+        assert!(
+            missing_step_end
+                .live_work(Path::new("x"), 0, 0)
+                .open_step
+                .is_some()
+        );
+
+        let mut missing_result_id = SessionState::default();
+        missing_result_id.apply(&ev("turn/start", 100, json!({"turn": 1})));
+        missing_result_id.apply(&ev(
+            "tool/call",
+            101,
+            json!({"turn": 1, "step": 1, "callId": "c1", "name": "pwsh"}),
+        ));
+        missing_result_id.apply(&ev("tool/result", 102, json!({})));
+        assert!(missing_result_id.problem.is_some());
+        assert_eq!(
+            missing_result_id.live_work(Path::new("x"), 0, 0).in_flight,
+            1
+        );
+    }
+
+    #[test]
+    fn rewritten_or_rotated_log_is_reread_from_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let sdir = root.join("s1");
+        fs::create_dir_all(&sdir).unwrap();
+        let path = sdir.join("session.v4.jsonl");
+        let now = now_ms();
+        let old = format!(
+            "{}\n{}\n",
+            json!({"type": "session", "version": 4, "id": "s1"}),
+            ev("turn/start", now, json!({"turn": 1}))
+        );
+        fs::write(&path, &old).unwrap();
+        let mut monitor = LogMonitor::new();
+        let snap = monitor.scan(&root, 0);
+        assert!(snap.work[0].open_turn.is_some());
+        assert!(!snap.work[0].uncertain);
+
+        // A larger rewrite with an unrelated id must reset the cache, not be
+        // interpreted as bytes appended to the old turn.
+        let new = format!(
+            "{}\n{}\n{}\n",
+            json!({"type": "session", "version": 4, "id": "s2"}),
+            ev("turn/end", now + 1, json!({"turn": 1})),
+            " ".repeat(128)
+        );
+        assert!(new.len() > old.len());
+        fs::write(&path, &new).unwrap();
+        let snap = monitor.scan(&root, 0);
+        assert!(snap.work[0].open_turn.is_none());
+        assert!(!snap.work[0].uncertain);
+
+        // Same-size replacement is detected through metadata/fingerprint.
+        let prefix = format!(
+            "{}\n{}\n",
+            json!({"type": "session", "version": 4, "id": "s3"}),
+            ev("turn/start", now + 2, json!({"turn": 2}))
+        );
+        let need = new.len().saturating_sub(prefix.len());
+        assert!(need >= 1, "fixture must be large enough");
+        let same = format!("{prefix}{}\n", " ".repeat(need - 1));
+        assert_eq!(same.len(), new.len(), "fixture must keep the file size");
+        fs::write(&path, &same).unwrap();
+        let snap = monitor.scan(&root, 0);
+        assert!(snap.work[0].open_turn.is_some());
+        assert!(!snap.work[0].uncertain);
     }
 }

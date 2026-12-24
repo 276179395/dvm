@@ -75,6 +75,18 @@ pub fn canonical_or_absolute(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
+pub fn is_path_within(path: &Path, ancestor: &Path) -> bool {
+    let path = PathBuf::from(display_path(&canonical_or_absolute(path)));
+    let ancestor = PathBuf::from(display_path(&canonical_or_absolute(ancestor)));
+    let path_parts: Vec<_> = path.components().collect();
+    let ancestor_parts: Vec<_> = ancestor.components().collect();
+    path_parts.len() >= ancestor_parts.len()
+        && path_parts.iter().zip(&ancestor_parts).all(|(p, a)| {
+            p.as_os_str().to_string_lossy().to_lowercase()
+                == a.as_os_str().to_string_lossy().to_lowercase()
+        })
+}
+
 pub struct StoreLock {
     file: File,
     #[allow(dead_code)]
