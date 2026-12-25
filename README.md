@@ -4,6 +4,8 @@
 
 它的用法类似 nvm / pyenv：安装多个版本，选一个作为当前版本。区别是 dvm 管理的是 Desktop profile 目录，不负责安装或升级 DSH 本体。dvm 不是 DSH 官方组件，不修改 DSH 程序。
 
+> 本文对应当前源码。已发布的 v0.1.2 不包含协作插件和自动重启。使用这些功能请按第 6 节构建，或确认下载的版本提供 `dvm plugin --help`。
+>
 > 目前仅支持 **Windows 10/11 x64**，使用 NTFS junction，不需要管理员权限或开发者模式。
 
 ## 1. 用现成的 dvm.exe
@@ -75,7 +77,7 @@ dvm create work --from default
 dvm use work
 ```
 
-如果当时还开着 Desktop，`create`（来源是当前活动版本时）和 `use` 会按下一节的规则先结束它；切换本身**不会自动启动** Desktop，完成后请手动重新打开。
+从活动版本复制时，`create` 会先停止 Desktop，完成后不会重开。如果再运行 `use` 时 Desktop 已经关闭，它将保持关闭。若由 `use` 停止 Desktop，切换成功后默认尝试重新打开。
 
 `work` 有自己的 profile 目录。用 `dvm create` 克隆时，`node_modules` 中的目录链接会保留，指向源目录内部的链接会改指副本中的对应位置。接管和重命名时，dvm 也会更新指向原目录内部的绝对链接。外部目录链接仍指向原目标，两个版本可能共享这些目录。
 
@@ -83,7 +85,7 @@ dvm use work
 
 ```powershell
 dvm use default
-# 重新打开 Desktop
+# 原本未运行时，手动打开 Desktop
 ```
 
 ### 1.4 日常命令
@@ -91,15 +93,33 @@ dvm use default
 | 命令 | 作用 |
 | --- | --- |
 | `dvm init [名字]` / `dvm adopt <名字>` | 接管尚未受管的真实 `desktop` 目录；名字默认 `default`。已经是链接或不存在时报错。 |
-| `dvm use <名字>` / `dvm switch <名字>` | 把 `desktop` 链接切到已有版本。版本不存在等错误会在结束 Desktop **之前**检查；已激活时是无操作。只切链接，不启动 Desktop。 |
+| `dvm use <名字>` / `dvm switch <名字>` | 把 `desktop` 链接切到已有版本。版本不存在等错误会在结束 Desktop **之前**检查；已激活时是无操作。默认尝试重开本次结束的 Desktop。加 `--no-restart` 可保持关闭。 |
 | `dvm create <名字> [--from <来源>]` / `dvm clone ...` | 从当前 profile 或指定来源复制一个新版本；来源可以是版本名，也可以是路径。新版本不会自动激活。 |
+| `dvm plugin install <名字>` / `dvm plugin remove <名字>` | 安装或移除指定版本的协作插件。先完全退出 Desktop。 |
 | `dvm list` / `dvm ls` | 列出所有版本，`*` 标出当前版本；未接管的真实目录、悬空或未知链接也会显示。 |
 | `dvm current` / `dvm cur` | 输出当前版本名。 |
-| `dvm status` / `dvm st` | 只读检查路径、Desktop 进程树和工作状态，不结束任何进程。 |
+| `dvm status` / `dvm st` | 只读检查路径、当前版本插件文件、Desktop 进程树和日志状态，不结束任何进程。 |
 | `dvm rename <旧名> <新名>` | 重命名未激活的版本，并更新版本内部的绝对链接。 |
 | `dvm remove <名字>` / `dvm rm <名字>` | 删除未激活的版本目录。会要求确认；非交互场景要加 `--yes`。删除不可恢复。 |
 
 所有命令都可以加 `--help` 查看内置帮助，例如 `dvm use --help`。
+
+### 1.5 协作插件 dvm-bridge
+
+`init` / `adopt` 会检查 profile 的 `package.json` 是否包含官方 `@deepseek-ai/dsh-base` 和 `@deepseek-ai/dsh-desktop-host` 两个 bundle。兼容时，在 Desktop 退出且接管成功后安装内置的 `dvm-bridge.mjs`，在同目录 `cordis.patch.yml` 中加入相对加载项。下次启动该版本时生效。无需另装 Node 或常驻服务。未识别的目录跳过安装。接管后安装失败时，版本仍已接管，可单独补装。
+
+已有版本可以分别管理插件。先完全退出 Desktop，然后运行需要的命令。
+
+```powershell
+dvm plugin install default
+dvm plugin install work
+dvm status                    # 显示当前版本的安装情况
+dvm plugin remove work        # 仅在需要卸载时运行
+```
+
+- `create` 会随版本复制插件并核对副本的脚本和相对加载项。复制与 `status` 仅检查文件，运行时连接要等切换时核实。
+- 支持缺失的 patch、官方空列表 `[]` 和可无损编辑的顶层 YAML 块列表。遇到 YAML 别名、同名冲突、链接、损坏配置或修改过的脚本会拒绝覆盖。请先备份并核对这两个文件。更新 dvm 前可用原版本的 dvm 移除旧插件，再用新版本安装。
+- 接口按官方 Windows Desktop 0.3.0-rc.5 随附包核对。其他版本可能无法加载或握手。切换前请保存重要工作。
 
 ## 2. 版本库在哪里
 
@@ -119,14 +139,14 @@ dvm use default
 
 - `init` 建立入口链接，`use` 更换链接，`create` 只复制新版本，不改变当前入口。
 - `rename`、`remove` 不允许作用于当前激活的版本。想删除 `work`，先 `dvm use default` 或另一个版本。
-- 切换后已经在内存中的旧 Desktop 进程不会热更新；所有模式最后都会结束它，请等 dvm 完成后再重新打开 Desktop。
+- 切换后已经在内存中的旧 Desktop 进程不会热更新；请等待命令完成，按终端提示确认是否需要手动打开 Desktop。
 
 ## 3. Desktop 正在运行怎么办
 
 当操作需要改动当前正被 Desktop 使用的 profile 时——`use`、`init`/`adopt`，以及从活动 profile 内取源的 `create`——dvm 会先检查 Desktop 和任务状态：
 
 - **Desktop 没在运行**：直接操作。
-- **在运行，日志确认空闲且状态明确**：不提问，直接结束整个 Desktop 进程树再操作。
+- **在运行，未指定策略且日志确认空闲**：不提问，直接结束整个 Desktop 进程树再操作。
 - **自动判定空闲后、真正结束前状态变了**：如果出现新活动或日志变得不确定，又没有显式 `--on-busy`，dvm 会恢复进程并报错，profile 保持不变。
 - **有活动任务，或状态无法确定**：交互终端会显示三个选择；非交互环境必须用 `--on-busy` 明确指定，否则报错，不结束进程也不改 profile。
 
@@ -135,17 +155,19 @@ dvm use default
 | 选择 | 等什么 | 代价 |
 | --- | --- | --- |
 | `kill` | 不等，立刻结束整个 Desktop 进程树 | 正在生成的回答、工具调用、后台作业和排队消息都会丢失。 |
-| `safe` | 等到安全点：没有在途工具调用、运行中的后台作业、排队消息，并且日志状态能确定 | 可能在一次工具调用完成后、模型还在继续生成时结束。它**不是**事务性 checkpoint：回合可能没有结束，之后的内存中进度会丢；已经落盘的文件和工具结果仍在。 |
-| `wait` | 等到当前所有回合、步骤、工具调用、后台作业和排队消息都完成，且日志状态能确定 | 最不容易打断任务，但可能要等很久；期间又发新消息会延长等待。 |
+| `safe` | 没有在途工具、后台作业、排队消息、待审批事项或上下文压缩，日志状态确定。`use` 还要求插件确认步骤边界或所有 Agent 空闲 | 可能在回合中途结束。它**不是**事务性 checkpoint：回合可能没有结束，之后的内存中进度会丢；已经落盘的文件和工具结果仍在。 |
+| `wait` | 在 `safe` 的基础上等待所有回合和步骤结束。`use` 还要求插件确认所有 Agent 空闲 | 最不容易打断任务，但可能要等很久；期间又发新消息会延长等待。 |
 
-三种选择都用于停止 Desktop。停止后，dvm 继续执行你请求的命令，`create` 不切换链接。**操作完成后请手动重新打开 Desktop。**
+**运行中的 Desktop 使用 `use` / `switch` 的 `safe` 或 `wait` 时，当前版本必须已加载 dvm-bridge**，即使日志看起来空闲也要握手。插件检查 Agent、作业和消息，在合适的执行边界短暂暂停并确认会话写入完成。新工作会使就绪失效，等待期间无需再次确认。`kill`、未指定策略时的日志空闲自动停止，以及首次接管和复制仍使用原来的外部停止流程。
+
+三种策略最终都强制结束进程树。只有本次 `use` 实际停止了 Desktop、切换成功且能核实原主程序路径时，才默认请求重启。启动时使用同一 `DSH_HOME`，不重放原命令行参数。可加 `--no-restart` 保持关闭。原本未运行、已激活、启动路径不确定或切换失败时不自动启动。`init`、`adopt` 和 `create` 完成后如有需要请手动打开。
 
 交互提示接受 `1`/`2`/`3` 或 `kill`/`safe`/`wait`。输入无效或直接回车会取消操作。非交互使用时：
 
 ```powershell
 dvm use work --on-busy kill
 
-dvm use work --on-busy safe --poll-ms 100
+dvm use work --on-busy safe --poll-ms 100 --no-restart
 dvm use work --on-busy wait --timeout 1800
 
 # init、adopt、create 也接受同一组选项
@@ -153,12 +175,13 @@ dvm init default --on-busy wait --timeout 600
 ```
 
 - `--timeout <秒>` 只对 `safe`/`wait` 生效。等待到期后，dvm 不会开始终止进程或改动 profile。如果已经挂起进程，会先尝试恢复。终止请求发出后的退出确认不计入等待超时。
-- `--poll-ms <毫秒>` 调整状态轮询间隔，默认 50，允许 20–5000。
+- `--poll-ms <毫秒>` 调整日志轮询间隔，默认 50，允许 20–5000。插件就绪会提前触发复查。
 - 等待时终端会打印状态。要取消请按 `Ctrl+C`；不要直接关闭终端或强杀 dvm 进程。取消后 profile 不变。
 
 ### 这些判定有多可靠
 
-dvm 是外挂工具，只能重放 DSH 写入 `$DSH_HOME/sessions` 的日志，没有 DSH 提供的暂停或 checkpoint 接口，所以 safe / wait 都是**保守的启发式判定**：
+dvm 重放 `$DSH_HOME/sessions` 的磁盘日志。协作等待还通过当前用户专用的本地命名管道核对 Host、活动 profile 与一次性请求。临时票据 `$DSH_HOME/.dvm-bridge-<Host PID>.ticket` 随请求关闭而清理。插件就绪和日志复核都通过才会停止。**判断仍有局限，停止、切换和重启不能作为一个事务执行。**
+
 
 - 自动停止、`safe` 和 `wait` 在挂起 Desktop 后会从头复核日志，以免漏掉文件大小和修改时间都没变的改写。日志很多时，Desktop 可能会暂停较长时间。
 - 日志中的未知事件、损坏或读不完整的最后一行会阻止自动停止。工具调用缺少结果时，步骤或回合结束也不会把它算作已完成。等待期间，已知有活动或状态不明的日志突然消失或被清空，也会阻止 `safe` / `wait`，直到日志恢复、超时或你取消。
@@ -212,13 +235,17 @@ dvm 无法确认这些进程树各自使用哪份日志。即使指定 `--on-bus
 
 如果只有部分进程成功终止，dvm 会尝试恢复剩余的挂起进程。请先检查 Desktop 状态，必要时完全退出后重新打开。如果替换链接失败，dvm 会尝试恢复原链接。恢复失败时请保留报错中的备份，先用 `dvm list` 和 `dvm status` 确认入口及版本目录。
 
+**提示 dvm-bridge 握手超时、连接中断或持久化失败。**
+
+握手最多等待 5 秒，较短的 `--timeout` 优先。检查 `dvm status` 的路径、当前版本与插件状态，确认双方使用相同的 `DSH_HOME`，完全退出 Desktop，必要时用 `dvm plugin install <当前版本>` 补装后重新打开。确认磁盘空间和会话写入正常。协作失败会取消切换，不会自动改用 `kill`。也可以先自行保存任务、完全退出 Desktop，再运行 `dvm use <名字>`。
+
 **`safe` / `wait` 一直不满足，或等得比预想久。**
 
 任务可能在等审批、还有排队消息，或遇到了无法确定的日志。看 `dvm status` 输出的状态；用 `--timeout` 限定等待，或按 `Ctrl+C` 取消后用 `--on-busy kill` / `safe` 重试。超时或取消不会动 profile。
 
 **切换完成后 Desktop 看起来还是旧环境。**
 
-切换时 Desktop 必须先完全退出，dvm 不会替你重新打开。请重新启动 Desktop；如果它仍在运行，说明切换没有成功或你打开的是另一个实例。用 `dvm current` 和 `dvm list` 检查链接指向。
+用 `dvm current` 和 `dvm list` 检查链接指向。重启提示仅表示已发出启动请求，不能保证界面或插件加载完成。如果启动失败，已成功切换的链接会保留。请检查 `DVM_DSH_EXE` 并手动启动 Desktop。
 
 **`rename` 或 `remove` 拒绝执行。**
 
@@ -226,7 +253,7 @@ dvm 无法确认这些进程树各自使用哪份日志。即使指定 `--on-bus
 
 ### 还原为普通目录（卸载 dvm）
 
-dvm 没有常驻服务，也不写注册表。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。**请先检查版本内部是否有指向该版本目录的绝对链接。** 手动移动目录会使这些链接失效。若有此类链接，请先备份并记录其目标，移动后改指新位置，确认插件可用前保留备份。若希望直接保留链接和版本目录，可以只移除 `dvm.exe`。
+dvm 没有常驻服务，也不写注册表。先完全退出 Desktop，对需要保留的每个已安装插件的版本执行 `dvm plugin remove <名字>`，再移除 dvm。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。**请先检查版本内部是否有指向该版本目录的绝对链接。** 手动移动目录会使这些链接失效。若有此类链接，请先备份并记录其目标，移动后改指新位置，确认插件可用前保留备份。若希望直接保留链接和版本目录，可以只移除 `dvm.exe`。
 
 以下示例假设使用默认路径，要还原的是 `default`，且已确认没有需要调整的内部绝对链接。
 
@@ -281,7 +308,10 @@ cargo install --path . --locked --force
 
 ### 6.3 修改源码后的检查
 
+插件测试和 Windows 假 Host 联测需要 Node.js 24 或更新版本。
+
 ```powershell
+node plugin/dvm-bridge.test.mjs
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test

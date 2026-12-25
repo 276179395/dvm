@@ -2,7 +2,7 @@
 
 //! End-to-end switching tests against a disposable DSH_HOME.
 //!
-//! A small PowerShell process whose command line contains a unique marker
+//! A PowerShell process or Node Host with a unique command-line marker
 //! stands in for a DSH Desktop process tree. The production detector supports
 //! this marker only when DVM_DSH_CMDLINE_MARKER is set explicitly, so these
 //! tests never see or touch the real Desktop running on the developer machine.
@@ -31,6 +31,19 @@ impl Env {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("dsh-home");
         fs::create_dir_all(home.join("profiles").join("desktop")).unwrap();
+        let manifest = json!({"dsh":{"profile":{"bundles":[
+            "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-desktop-host"
+        ]}}});
+        fs::write(
+            home.join("profiles/desktop/package.json"),
+            manifest.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join("profiles/desktop/cordis.patch.yml"),
+            "# user patch\n[]\n",
+        )
+        .unwrap();
         let sessions = home.join("sessions");
         fs::create_dir_all(&sessions).unwrap();
         fs::write(
@@ -105,11 +118,43 @@ struct FakePid {
 }
 
 impl FakePid {
-    fn spawn(marker: &str) -> Self {
+    fn host(env: &Env) -> Self {
+        let child = Command::new("node")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-host.mjs"))
+            .arg(&env.marker)
+            .env("DSH_HOME", &env.home)
+            .env("DVM_DSH_CMDLINE_MARKER", &env.marker)
+            .env_remove("DVM_HOME")
+            .env_remove("DVM_DSH_EXE")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("Node 24+ is required for the fake Desktop Host");
+        let mut fake = Self { child };
+        fake.wait_for(env, "started");
+        fake
+    }
+
+    fn wait_for(&mut self, env: &Env, file: &str) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !env.home.join(file).exists() {
+            assert!(
+                self.is_alive() && std::time::Instant::now() < until,
+                "fake Host: {file}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn spawn(env: &Env) -> Self {
+        let marker = &env.marker;
         // A trailing comment lets the marker appear in PowerShell's -Command
         // argument while Start-Sleep keeps the process alive until DVM kills it.
         let script = format!("Start-Sleep -Seconds 120 # {marker}");
         let child = Command::new("powershell.exe")
+            .env("DSH_HOME", &env.home)
+            .env("DVM_DSH_CMDLINE_MARKER", marker)
+            .env_remove("DVM_HOME")
+            .env_remove("DVM_DSH_EXE")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -260,7 +305,7 @@ fn assert_still_waiting(child: &mut Child, stderr_so_far: &str) {
 fn kill_stops_busy_desktop_tree_and_switches() {
     let marker = format!("DVM_TEST_MARKER_KILL_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::spawn(&env);
     let path = session_path(&env);
     append_busy(&path, now_ms());
 
@@ -292,7 +337,7 @@ fn kill_stops_busy_desktop_tree_and_switches() {
 fn safe_waits_for_tool_and_job_then_stops_before_turn_ends() {
     let marker = format!("DVM_TEST_MARKER_SAFE_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::host(&env);
     let path = session_path(&env);
     append_busy(&path, now_ms());
 
@@ -328,7 +373,7 @@ fn safe_waits_for_tool_and_job_then_stops_before_turn_ends() {
 fn wait_does_not_stop_at_safe_point_until_turn_ends() {
     let marker = format!("DVM_TEST_MARKER_WAIT_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::host(&env);
     let path = session_path(&env);
     append_busy(&path, now_ms());
 
@@ -375,7 +420,7 @@ fn wait_does_not_stop_at_safe_point_until_turn_ends() {
 fn idle_desktop_is_stopped_without_prompt_or_policy() {
     let marker = format!("DVM_TEST_MARKER_IDLE_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::spawn(&env);
     let path = session_path(&env);
     let at = now_ms();
     append_busy(&path, at);
@@ -394,7 +439,7 @@ fn idle_desktop_is_stopped_without_prompt_or_policy() {
 fn busy_noninteractive_without_policy_fails_without_switching_or_killing() {
     let marker = format!("DVM_TEST_MARKER_PROMPT_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::spawn(&env);
     let path = session_path(&env);
     append_busy(&path, now_ms());
 
@@ -416,7 +461,7 @@ fn busy_noninteractive_without_policy_fails_without_switching_or_killing() {
 fn active_name_case_and_inactive_clone_never_stop_desktop() {
     let marker = format!("DVM_TEST_MARKER_CASE_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::spawn(&env);
     assert!(env.run(&["use", "DEFAULT"]).status.success());
     assert!(!env.run(&["remove", "DEFAULT", "--yes"]).status.success());
     assert!(!env.run(&["rename", "DEFAULT", "other"]).status.success());
@@ -433,7 +478,7 @@ fn active_name_case_and_inactive_clone_never_stop_desktop() {
 fn deadline_beats_a_long_poll_even_if_work_finishes_late() {
     let marker = format!("DVM_TEST_MARKER_TIMEOUT_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::spawn(&env);
     let path = session_path(&env);
     append_busy(&path, now_ms());
     let mut dvm = spawn_dvm(
@@ -469,8 +514,8 @@ fn deadline_beats_a_long_poll_even_if_work_finishes_late() {
 fn independent_desktops_are_not_stopped_even_with_kill() {
     let marker = format!("DVM_TEST_MARKER_MULTIPLE_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut a = FakePid::spawn(&marker);
-    let mut b = FakePid::spawn(&marker);
+    let mut a = FakePid::spawn(&env);
+    let mut b = FakePid::spawn(&env);
     let out = env.run(&["use", "work", "--on-busy", "kill"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("多个独立"), "{}", stderr(&out));
@@ -482,7 +527,7 @@ fn independent_desktops_are_not_stopped_even_with_kill() {
 fn missing_tool_result_cannot_trigger_idle_auto_stop() {
     let marker = format!("DVM_TEST_MARKER_RESULT_{}", std::process::id());
     let env = Env::new(&marker);
-    let mut fake = FakePid::spawn(&marker);
+    let mut fake = FakePid::spawn(&env);
     let path = session_path(&env);
     let at = now_ms();
     append_frame(
@@ -505,4 +550,87 @@ fn missing_tool_result_cannot_trigger_idle_auto_stop() {
     assert!(!out.status.success() && stderr(&out).contains("--on-busy"));
     assert!(fake.is_alive());
     env.assert_uses("default");
+}
+
+#[test]
+fn plugin_follows_clone_and_can_be_removed_independently() {
+    let env = Env::new(&format!("DVM_PLUGIN_{}", std::process::id()));
+    let default = env.version("default").join("dvm-bridge.mjs");
+    let work = env.version("work").join("dvm-bridge.mjs");
+    assert_eq!(fs::read(&default).unwrap(), fs::read(&work).unwrap());
+    let patch = env.version("work").join("cordis.patch.yml");
+    let installed = fs::read(&patch).unwrap();
+    assert!(env.run(&["plugin", "remove", "work"]).status.success());
+    assert_eq!(fs::read_to_string(&patch).unwrap(), "# user patch\n[]\n");
+    assert!(default.is_file() && !work.exists());
+    assert!(env.run(&["plugin", "install", "work"]).status.success());
+    assert_eq!(fs::read(&patch).unwrap(), installed);
+    let mut fake = FakePid::spawn(&env);
+    assert!(!env.run(&["plugin", "remove", "default"]).status.success());
+    assert!(fake.is_alive() && default.is_file());
+    env.assert_uses("default");
+}
+
+#[test]
+fn explicit_safe_never_stops_an_idle_desktop_without_a_plugin_handshake() {
+    let env = Env::new(&format!("DVM_NO_BRIDGE_{}", std::process::id()));
+    assert!(env.run(&["plugin", "remove", "default"]).status.success());
+    let mut fake = FakePid::spawn(&env);
+    let out = env.run(&["use", "work", "--on-busy", "safe", "--timeout", "8"]);
+    assert!(
+        !out.status.success() && stderr(&out).contains("握手超时"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn aborting_cli_during_flush_releases_host_without_switching() {
+    let env = Env::new(&format!("DVM_DISCONNECT_{}", std::process::id()));
+    fs::write(env.home.join("block"), "1").unwrap();
+    let mut fake = FakePid::host(&env);
+    let mut child = spawn_dvm(
+        &env,
+        &["use", "work", "--on-busy", "wait", "--timeout", "15"],
+    );
+    fake.wait_for(&env, "flushing");
+    assert!(!env.home.join("released").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fake.wait_for(&env, "released");
+    assert!(fake.is_alive());
+    assert!(
+        !env.home
+            .join(format!(".dvm-bridge-{}.ticket", fake.child.id()))
+            .exists()
+    );
+    env.assert_uses("default");
+}
+
+#[test]
+fn persistence_failure_cancels_switch_and_releases_host() {
+    let env = Env::new(&format!("DVM_FLUSH_{}", std::process::id()));
+    fs::write(env.home.join("fail"), "1").unwrap();
+    let mut fake = FakePid::host(&env);
+    let out = env.run(&["use", "work", "--on-busy", "wait", "--timeout", "10"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    fake.wait_for(&env, "released");
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn switch_alias_and_no_restart_keep_a_closed_desktop_closed() {
+    let env = Env::new(&format!("DVM_CLOSED_{}", std::process::id()));
+    let out = env.run(&["switch", "work", "--on-busy", "wait", "--no-restart"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("已请求重新启动"));
+    env.assert_uses("work");
+    assert!(
+        !env.run(&["create", "copy", "--no-restart"])
+            .status
+            .success()
+    );
 }

@@ -6,15 +6,16 @@ use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 
+use crate::bridge::Bridge;
 use crate::log::{LogMonitor, ScanSnapshot, WorkTotals};
 use crate::paths::Paths;
-use crate::process::{DshFinder, DshSnapshot};
+use crate::process::{DshFinder, DshSnapshot, Restart};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BusyChoice {
     /// 立即结束 Desktop 进程树。
     Kill,
-    /// 等到没有在途工具调用、后台作业和排队消息，且日志状态确定。
+    /// 等待安全点，要求没有在途工具、后台作业、排队消息、审批和上下文压缩，且日志状态确定。
     Safe,
     /// 在 safe 的基础上，继续等所有回合和步骤结束。
     Wait,
@@ -35,10 +36,13 @@ pub struct StopOptions {
     pub on_busy: Option<BusyChoice>,
     pub timeout_seconds: Option<u64>,
     pub poll_ms: u64,
+    /// Only use/switch requests cooperation and can restart Desktop.
+    pub switching: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Default)]
 pub struct StopReport {
+    pub restart: Option<Restart>,
     pub was_running: bool,
     pub choice: Option<BusyChoice>,
     pub pids_stopped: usize,
@@ -49,8 +53,14 @@ pub struct StopReport {
 
 pub fn describe_work(t: WorkTotals) -> String {
     let mut text = format!(
-        "未结束回合 {}, 进行中步骤 {}, 在途工具调用 {}, 运行中后台任务 {}, 待处理队列 {}, 无法判定的会话 {}",
-        t.open_turns, t.open_steps, t.in_flight_calls, t.jobs, t.pending, t.uncertain_sessions
+        "未结束回合 {}, 进行中步骤 {}, 在途工具调用 {}, 运行中后台任务 {}, 待处理队列 {}, 未结束审批/上下文压缩/子工具调用 {}, 无法判定的会话 {}",
+        t.open_turns,
+        t.open_steps,
+        t.in_flight_calls,
+        t.jobs,
+        t.pending,
+        t.operations,
+        t.uncertain_sessions
     );
     if t.scan_warnings > 0 {
         text.push_str(&format!(", 扫描警告 {}", t.scan_warnings));
@@ -199,13 +209,7 @@ fn stop_with_finder(
 ) -> Result<StopReport, String> {
     let initial_proc = finder.scan()?;
     if !initial_proc.is_running() {
-        return Ok(StopReport {
-            was_running: false,
-            choice: None,
-            pids_stopped: 0,
-            exited_on_own: false,
-            idle_auto_stop: false,
-        });
+        return Ok(StopReport::default());
     }
     if finder.is_inside_dsh(&initial_proc) {
         return Err(
@@ -235,7 +239,32 @@ fn stop_with_finder(
     let deadline = wait_deadline(choice, opts.timeout_seconds)?;
     let poll = Duration::from_millis(opts.poll_ms.clamp(20, 5_000));
     let mut last_status = Instant::now() - Duration::from_secs(10);
-    let mut announced_wait = false;
+    let cooperative = opts.switching && choice != BusyChoice::Kill;
+    if cooperative {
+        let message = match choice {
+            BusyChoice::Safe => "等待 Agent 到达安全点",
+            _ => "等待当前任务完成",
+        };
+        eprintln!("{message}（dvm-bridge）… 按 Ctrl+C 取消。");
+    }
+    let original_host = cooperative
+        .then(|| finder.host(&initial_proc))
+        .transpose()?;
+    let mut announced_wait = cooperative;
+    let mut bridge = None;
+    let mut retry_at = Instant::now();
+    let bridge_ready = |bridge: &mut Option<Bridge>, snapshot: &DshSnapshot| {
+        let Some(request) = bridge else {
+            return Ok(!cooperative);
+        };
+        let host = finder.host(snapshot)?;
+        if !original_host
+            .is_some_and(|p| p.pid == host.pid && p.creation_time == host.creation_time)
+        {
+            return Err("等待期间 Desktop Host 已更换，已取消切换".into());
+        }
+        request.poll(snapshot)
+    };
 
     let mut retries = 0;
     loop {
@@ -244,7 +273,14 @@ fn stop_with_finder(
         check_wait(deadline)?;
         current.validate_for_stop(&initial_proc)?;
         if !current.is_running() {
+            if cooperative {
+                return Err(
+                    "协作等待期间 Desktop 已退出，无法复核插件状态，profile 未改动。请重试。"
+                        .into(),
+                );
+            }
             return Ok(StopReport {
+                restart: None,
                 was_running: true,
                 choice: if auto_idle { None } else { Some(choice) },
                 pids_stopped: 0,
@@ -252,6 +288,13 @@ fn stop_with_finder(
                 idle_auto_stop: auto_idle,
             });
         }
+        if let Some(host) = original_host
+            && bridge.is_none()
+            && Instant::now() >= retry_at
+        {
+            bridge = Some(Bridge::new(paths, host, choice.label())?);
+        }
+        let plugin_ready = bridge_ready(&mut bridge, &current)?;
         let state = monitor.scan(&paths.sessions, current.cutoff_ms());
         if auto_idle && !idle_confirmed(&state) {
             // Only an explicit --on-busy permits stopping a non-idle Desktop
@@ -271,7 +314,13 @@ fn stop_with_finder(
             BusyChoice::Wait => state.is_complete(),
         };
 
-        if quick_ready {
+        if plugin_ready && !quick_ready && cooperative {
+            // Never leave an Agent held waiting for a log that may require
+            // the Agent itself to advance. A retry gets a new request ID.
+            bridge = None;
+            retry_at = Instant::now() + Duration::from_secs(1);
+        }
+        if quick_ready && plugin_ready && bridge_ready(&mut bridge, &current)? {
             check_wait(deadline)?;
             retries += 1;
             if retries > 64 {
@@ -315,7 +364,15 @@ fn stop_with_finder(
                     BusyChoice::Wait => after_logs.is_complete(),
                 }
             };
-            if ready_now {
+            // Drain any REVOKE sent before the Host was frozen.
+            // Once frozen, the plugin cannot answer a fresh request.
+            let still_ready = bridge_ready(&mut bridge, &after).map_err(|e| tree.abort(&e))?;
+            if ready_now && still_ready {
+                let restart = if opts.switching {
+                    finder.restart_target(&after)
+                } else {
+                    None
+                };
                 let pid_count = tree.pids().len();
                 check_wait(deadline).map_err(|e| tree.abort(&e))?;
                 let failures = tree.kill();
@@ -348,12 +405,17 @@ fn stop_with_finder(
                     return Err("已取消（Ctrl+C）：DSH Desktop 进程树已结束，但 profile 未改动；重新打开桌面端即可恢复。".into());
                 }
                 return Ok(StopReport {
+                    restart,
                     was_running: true,
                     choice: if auto_idle { None } else { Some(choice) },
                     pids_stopped: pid_count,
                     exited_on_own: false,
                     idle_auto_stop: auto_idle,
                 });
+            }
+            if cooperative && !ready_now {
+                bridge = None;
+                retry_at = Instant::now() + Duration::from_secs(1);
             }
             if auto_idle {
                 tree.resume()?;
@@ -395,9 +457,24 @@ fn stop_with_finder(
             eprintln!("仍在等待（{}）：{}", choice.label(), describe_work(t));
             last_status = Instant::now();
         }
-        thread::sleep(deadline.map_or(poll, |end| {
-            poll.min(end.saturating_duration_since(Instant::now()))
-        }));
+        // Keep the pipe responsive even with a long log polling interval.
+        let wake = Instant::now() + poll;
+        loop {
+            let end = deadline.map_or(wake, |d| d.min(wake));
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+            check_wait(deadline)?;
+            if let Some(request) = &mut bridge {
+                if request.poll(&current)? {
+                    break;
+                }
+            } else if cooperative && Instant::now() >= retry_at {
+                break;
+            }
+        }
     }
 }
 
@@ -470,6 +547,8 @@ mod tests {
             Command::new("powershell.exe")
                 .current_dir(home)
                 .env("DSH_HOME", home)
+                .env_remove("DVM_HOME")
+                .env_remove("DVM_DSH_EXE")
                 .env("DVM_DSH_CMDLINE_MARKER", &marker)
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .stdin(Stdio::null())
@@ -491,6 +570,7 @@ mod tests {
             on_busy: None,
             timeout_seconds: None,
             poll_ms: 50,
+            switching: true,
         };
         let err = stop_with_finder(&paths, &opts, &finder, || {
             fs::write(home.join("request"), "ok").unwrap();

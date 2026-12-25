@@ -14,6 +14,34 @@ use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
 use crate::util::display_path;
+#[cfg(windows)]
+pub(crate) use os::process_creation_time;
+
+/// Keep the verified executable open without write/delete sharing through the
+/// link swap. Never replay a command line or launch a detected script host.
+#[derive(Debug)]
+pub struct Restart {
+    exe: PathBuf,
+    _image: std::fs::File,
+}
+
+impl Restart {
+    pub fn launch(&self, home: &Path) -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        if std::fs::canonicalize(&self.exe)? != self.exe {
+            return Err(io::Error::other("Desktop 启动路径已改变"));
+        }
+        Command::new(&self.exe)
+            .current_dir(self.exe.parent().expect("absolute executable"))
+            .env("DSH_HOME", home)
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ProcInfo {
@@ -120,6 +148,61 @@ impl DshFinder {
             }
         };
         Self { mode }
+    }
+
+    pub fn host<'a>(&self, snapshot: &'a DshSnapshot) -> Result<&'a ProcInfo, String> {
+        // Marker mode is confined to disposable test hosts.
+        if matches!(self.mode, Mode::Marker(_))
+            && let [root] = snapshot.roots.as_slice()
+        {
+            return Ok(root);
+        }
+        let install = match &self.mode {
+            Mode::Install(Some(path)) => Some(normalize_path(&path.to_string_lossy())),
+            _ => None,
+        };
+        let mut hosts = snapshot
+            .family
+            .iter()
+            .filter(|p| is_desktop_host_cmd(&p.cmd) && is_allowed_host_executable(p, &install));
+        let host = hosts
+            .next()
+            .ok_or("找不到 Desktop Host，无法连接 dvm-bridge，请检查 Desktop 版本及 DVM_DSH_EXE")?;
+        if hosts.next().is_some() {
+            return Err("检测到多个 Desktop Host，无法确认协作插件身份".into());
+        }
+        Ok(host)
+    }
+
+    #[cfg(not(windows))]
+    pub fn restart_target(&self, _snapshot: &DshSnapshot) -> Option<Restart> {
+        None
+    }
+
+    #[cfg(windows)]
+    pub fn restart_target(&self, snapshot: &DshSnapshot) -> Option<Restart> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Mode::Install(Some(expected)) = &self.mode else {
+            return None;
+        };
+        let [root] = snapshot.roots.as_slice() else {
+            return None;
+        };
+        let actual = root.exe.as_ref()?;
+        if !expected.is_absolute()
+            || !expected.extension()?.eq_ignore_ascii_case("exe")
+            || is_desktop_host_cmd(&root.cmd)
+            || normalize_path(actual.to_str()?) != normalize_path(expected.to_str()?)
+        {
+            return None;
+        }
+        let exe = std::fs::canonicalize(actual).ok()?;
+        let image = std::fs::File::options()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(&exe)
+            .ok()?;
+        Some(Restart { exe, _image: image })
     }
 
     pub fn mode_description(&self) -> String {
@@ -814,6 +897,52 @@ mod tests {
             &proc_with_exe("node.exe", "node.exe"),
             &None
         ));
+    }
+
+    #[test]
+    fn bridge_requires_one_host_with_the_expected_executable() {
+        let path = r"C:\Apps\Desktop.exe";
+        let finder = DshFinder {
+            mode: Mode::Install(Some(path.into())),
+        };
+        let mut tree = DshSnapshot::default();
+        tree.family.push(proc_with_exe("node.exe", "node"));
+        assert!(finder.host(&tree).is_err());
+        tree.family.push(proc_with_exe(path, "Desktop"));
+        assert_eq!(finder.host(&tree).unwrap().name, "Desktop");
+        let mut second = proc_with_exe(path, "Desktop");
+        second.pid = 42;
+        tree.family.push(second);
+        assert!(finder.host(&tree).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_rejects_markers_and_host_scripts_and_reports_launch_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.exe");
+        std::fs::write(&path, "invalid test executable").unwrap();
+        let finder = DshFinder {
+            mode: Mode::Install(Some(path.clone())),
+        };
+        let mut tree = DshSnapshot::default();
+        tree.roots
+            .push(proc_with_exe(path.to_str().unwrap(), "Desktop"));
+        assert!(finder.restart_target(&tree).is_none());
+        tree.roots[0].cmd.truncate(1);
+        assert!(
+            DshFinder::for_test("fake".into())
+                .restart_target(&tree)
+                .is_none()
+        );
+        let target = finder.restart_target(&tree).unwrap();
+        assert!(target.launch(dir.path()).is_err());
+        assert!(std::fs::write(&path, "changed").is_err());
+        drop(target);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "invalid test executable"
+        );
     }
 
     #[test]

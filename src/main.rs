@@ -1,7 +1,29 @@
+#[cfg(windows)]
+mod bridge;
+#[cfg(not(windows))]
+mod bridge {
+    use crate::{
+        paths::Paths,
+        process::{DshSnapshot, ProcInfo},
+    };
+    // Unix development builds retain their original log-only stop policy.
+    pub enum Bridge {}
+    impl Bridge {
+        pub fn new(_: &Paths, _: &ProcInfo, _: &str) -> Result<Self, String> {
+            Err("协作插件仅支持 Windows".into())
+        }
+        pub fn poll(&mut self, _: &DshSnapshot) -> Result<bool, String> {
+            match *self {}
+        }
+    }
+    #[cfg(test)]
+    mod protocol;
+}
 mod busy;
 mod link;
 mod log;
 mod paths;
+mod plugin;
 mod process;
 mod store;
 mod util;
@@ -31,7 +53,7 @@ use crate::util::{display_path, validate_name};
     name = "dvm",
     version,
     about = "DeepSeek Harness Desktop profile 版本切换器",
-    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。"
+    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。use 的 safe/wait 需要当前版本已加载 dvm-bridge。"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -48,7 +70,7 @@ struct StopArgs {
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
 
-    /// safe/wait 时的状态轮询间隔（毫秒）
+    /// safe/wait 的日志轮询间隔（毫秒），插件就绪时可提前复查
     #[arg(long, value_name = "MS", default_value_t = 50, value_parser = clap::value_parser!(u64).range(20..=5000))]
     poll_ms: u64,
 }
@@ -59,13 +81,14 @@ impl StopArgs {
             on_busy: self.on_busy,
             timeout_seconds: self.timeout,
             poll_ms: self.poll_ms,
+            switching: false,
         }
     }
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 把当前真实的 desktop profile 收进版本库（默认名字 default），并在原位置留下目录链接
+    /// 把当前真实的 desktop profile 收进版本库（默认名字 default），在原位置留下目录链接，并为兼容的 profile 安装 dvm-bridge
     Init {
         /// 保存当前 profile 的版本名
         #[arg(default_value = "default")]
@@ -81,15 +104,23 @@ enum Commands {
         stop: StopArgs,
     },
 
-    /// 将 desktop profile 切换到指定版本（只建立链接，不启动 Desktop）
+    /// 切换版本。safe/wait 要求 dvm-bridge。成功后尝试重开本次结束的 Desktop
+    ///
+    /// 运行中的 Desktop 需由当前版本加载插件才能使用 safe/wait。握手最多 5 秒。
+    /// 退出 Desktop 后可用 dvm plugin install <当前版本> 安装。
+    /// kill 和未指定策略时的日志空闲自动停止不请求插件。
+    /// 未运行或无法核实启动路径时不重启。
     #[command(visible_alias = "switch")]
     Use {
         name: String,
+        /// 即使本次结束了 Desktop，切换后也不重新启动
+        #[arg(long)]
+        no_restart: bool,
         #[command(flatten)]
         stop: StopArgs,
     },
 
-    /// 从当前 profile 或指定来源复制出一个独立的新版本（保留 node_modules 内的目录链接）
+    /// 从当前 profile 或指定来源复制出新版本，保留目录链接并核对 dvm-bridge
     #[command(visible_alias = "clone")]
     Create {
         name: String,
@@ -100,6 +131,12 @@ enum Commands {
         stop: StopArgs,
     },
 
+    /// 管理已接管版本的 dvm-bridge 协作插件（需先退出 Desktop）
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+
     /// 列出所有版本和当前的 desktop profile
     #[command(visible_alias = "ls")]
     List,
@@ -108,7 +145,7 @@ enum Commands {
     #[command(visible_alias = "cur")]
     Current,
 
-    /// 显示路径、Desktop 进程和 agent 工作状态（只读，不结束任何进程）
+    /// 显示路径、插件安装情况、Desktop 进程和 Agent 日志状态（只读，不结束任何进程）
     #[command(visible_alias = "st")]
     Status,
 
@@ -123,6 +160,14 @@ enum Commands {
         #[arg(long, short)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginAction {
+    /// 安装内置插件，下次启动该版本时加载
+    Install { name: String },
+    /// 移除未被修改的内置插件和对应 patch
+    Remove { name: String },
 }
 
 fn main() -> ExitCode {
@@ -141,7 +186,12 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init { name, stop } => cmd_adopt(&paths, &name, &stop),
         Commands::Adopt { name, stop } => cmd_adopt(&paths, &name, &stop),
-        Commands::Use { name, stop } => cmd_use(&paths, &name, &stop),
+        Commands::Use {
+            name,
+            stop,
+            no_restart,
+        } => cmd_use(&paths, &name, &stop, no_restart),
+        Commands::Plugin { action } => cmd_plugin(&paths, action),
         Commands::Create { name, from, stop } => cmd_create(&paths, &name, from.as_deref(), &stop),
         Commands::List => cmd_list(&paths),
         Commands::Current => cmd_current(&paths),
@@ -149,6 +199,35 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Rename { old, new } => cmd_rename(&paths, &old, &new),
         Commands::Remove { name, yes } => cmd_remove(&paths, &name, yes),
     }
+}
+
+fn cmd_plugin(paths: &Paths, action: PluginAction) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("协作插件仅支持 Windows".into());
+    }
+    let (name, install) = match action {
+        PluginAction::Install { name } => (name, true),
+        PluginAction::Remove { name } => (name, false),
+    };
+    validate_name(&name)?;
+    let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
+    if !version_exists(paths, &name) {
+        return Err(format!("版本 '{name}' 不存在或不是真实目录"));
+    }
+    let guard = InterruptGuard::arm_fresh()?;
+    if DshFinder::new().scan()?.is_running() {
+        return Err("请先完全退出 Desktop，再修改 dvm-bridge 插件".into());
+    }
+    guard.check()?;
+    let root = paths.version(&name);
+    if install {
+        plugin::install(&root)?;
+        println!("版本 '{name}' 已安装 dvm-bridge，下次启动时加载。");
+    } else {
+        plugin::remove(&root)?;
+        println!("版本 '{name}' 已无 dvm-bridge。");
+    }
+    Ok(())
 }
 
 fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
@@ -177,6 +256,7 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
         }
         _ => return Err(format!("{} 不是目录", display_path(&paths.profile))),
     }
+    let compatible = cfg!(windows) && plugin::compatible(&paths.profile)?;
     let report = ensure_desktop_stopped(paths, &stop.options())?;
     announce_stop(&report);
     let interrupt = InterruptGuard::arm()?;
@@ -199,6 +279,21 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     }
     if let Some(warning) = outcome.cleanup_warning {
         eprintln!("注意：{warning}");
+    }
+    if compatible {
+        interrupt
+            .check()
+            .map_err(|_| "已取消安装插件".to_owned())
+            .and_then(|_| ensure_desktop_not_restarted())
+            .and_then(|_| plugin::install(&paths.version(name)))
+            .map_err(|e| {
+                format!("版本 '{name}' 已接管，但未完成插件安装：{e}。退出 Desktop 后运行 dvm plugin install {name}")
+            })?;
+        println!("已安装 dvm-bridge，下次启动 Desktop 时加载。");
+    } else {
+        eprintln!(
+            "未识别到兼容的 Desktop profile，已跳过插件安装。use 的 safe/wait 需要 dvm-bridge。"
+        );
     }
     println!("现在可以运行 dvm create <新版本> 创建变体，或运行 dvm use <版本>。");
     if report.was_running && report.pids_stopped > 0 {
@@ -230,7 +325,7 @@ fn preflight_use(paths: &Paths, name: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
+fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs, no_restart: bool) -> Result<(), String> {
     // Validate the target before stopping anything. Re-check under the lock.
     let _early = preflight_use(paths, name)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
@@ -239,7 +334,11 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
         println!("desktop profile 已经是 '{name}'，无需切换。");
         return Ok(());
     }
-    let report = ensure_desktop_stopped(paths, &stop.options())?;
+    let opts = StopOptions {
+        switching: cfg!(windows),
+        ..stop.options()
+    };
+    let report = ensure_desktop_stopped(paths, &opts)?;
     announce_stop(&report);
     let interrupt = InterruptGuard::arm()?;
     interrupt.check()?;
@@ -257,10 +356,27 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
         display_path(&paths.profile),
         display_path(&paths.version(name))
     );
-    if report.was_running && report.pids_stopped > 0 {
-        println!("请重新启动 DeepSeek Harness Desktop，新进程会加载 '{name}'。");
+    if !no_restart && let Some(target) = report.restart {
+        let startup = || -> Result<(), String> {
+            ensure_desktop_not_restarted()?;
+            if !current_profile(paths)
+                .map_err(|e| e.to_string())?
+                .is_active(name)
+            {
+                return Err("入口已更换".into());
+            }
+            interrupt.check().map_err(|_| "已取消重启")?;
+            target.launch(&paths.dsh_home).map_err(|e| e.to_string())
+        };
+        startup().map_err(|e| {
+            format!("已切换到 '{name}'，但未能启动 Desktop：{e}。请检查进程并手动打开。")
+        })?;
+        println!("已请求重新启动 Desktop 加载 '{name}'。");
     } else {
-        println!("现在启动 DeepSeek Harness Desktop 即可加载 '{name}'。");
+        if !no_restart && report.pids_stopped > 0 {
+            eprintln!("无法核实或锁定 Desktop 启动路径，已跳过自动重启。");
+        }
+        println!("请手动启动 DeepSeek Harness Desktop 加载 '{name}'。");
     }
     Ok(())
 }
@@ -308,13 +424,7 @@ fn cmd_create(
         announce_stop(&report);
         report
     } else {
-        StopReport {
-            was_running: false,
-            choice: None,
-            pids_stopped: 0,
-            exited_on_own: false,
-            idle_auto_stop: false,
-        }
+        StopReport::default()
     };
 
     println!("正在复制 {} -> 版本 '{name}'…", display_path(&source));
@@ -331,6 +441,13 @@ fn cmd_create(
         "已创建版本 '{name}'：{} 个文件, {} 个目录, {} 个目录链接。",
         stats.files, stats.dirs, stats.dir_links
     );
+    match plugin::installed(&paths.version(name)) {
+        Ok(true) => println!("已核对副本中的 dvm-bridge 文件与相对加载路径。"),
+        Ok(false) => {
+            println!("副本未安装 dvm-bridge。需要协作等待时请运行 dvm plugin install {name}。")
+        }
+        Err(e) => eprintln!("注意：版本 '{name}' 已创建，但插件核对失败：{e}"),
+    }
     println!("它目前不是当前版本。运行 dvm use {name} 切换过去。");
     if report.was_running && report.pids_stopped > 0 {
         println!("请重新启动 DeepSeek Harness Desktop。");
@@ -369,6 +486,15 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
     let versions = list_versions(paths).unwrap_or_default();
     println!("当前版本：{}", current.describe());
     println!("版本库版本数：{}", versions.len());
+    if let CurrentProfile::Managed(name) = &current {
+        match plugin::installed(&paths.version(name)) {
+            Ok(true) => println!("dvm-bridge：已安装（未探测运行时连接）。"),
+            Ok(false) => {
+                println!("dvm-bridge：未安装。退出 Desktop 后可运行 dvm plugin install {name}。")
+            }
+            Err(e) => println!("dvm-bridge：无法确认安装状态，{e}"),
+        }
+    }
     if matches!(current, CurrentProfile::Managed(_))
         && let LinkState::DirLink(target) = inspect(&paths.profile).map_err(|e| e.to_string())?
     {
@@ -431,6 +557,12 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         }
         if w.jobs > 0 {
             parts.push(format!("{} 个运行中后台任务", w.jobs));
+        }
+        if w.operations > 0 {
+            parts.push(format!(
+                "{} 项未结束的审批、上下文压缩或子工具调用",
+                w.operations
+            ));
         }
         if w.pending > 0 {
             parts.push(format!("{} 条待处理队列", w.pending));

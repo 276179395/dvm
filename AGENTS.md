@@ -32,8 +32,9 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 | 命令 | 必须保持的语义 |
 | --- | --- |
 | `init [NAME]` / `adopt NAME` | `init` 默认名为 `default`。只接管真实存在、尚未受管的目录。缺失、链接、未知类型或目标被占用均拒绝。 |
-| `use NAME` / `switch NAME` | 先检查目标和当前状态，持锁后复查。已激活则无操作，目标不存在等错误必须在停止 Desktop 前报出。仅切链接，不启动 Desktop。 |
+| `use NAME` / `switch NAME` | 先检查目标和当前状态，持锁后复查。已激活则无操作，目标不存在等错误必须在停止 Desktop 前报出。协作等待和重启见第 7 节。仅此命令支持 `--no-restart`。 |
 | `create NAME [--from NAME_OR_PATH]` / `clone` | 复制当前 profile、指定版本或路径，不激活。仅当来源位于活动 profile 内才走停止流程，复制非活动版本不能结束 Desktop。 |
+| `plugin install NAME` / `plugin remove NAME` | 完全退出 Desktop 后对指定受管版本安装或移除协作插件。 |
 | `list` / `ls`、`current` / `cur`、`status` / `st` | 只读。`list` 标出活动版本并显示未接管、悬空或未知链接。`status` 显示路径、识别方式和进程状态，检测到 Desktop 时再显示工作状态。 |
 | `rename OLD NEW` | 只重命名已存在的非活动版本。即使新旧名字相同，也要先验证源版本和活动状态。 |
 | `remove NAME` / `rm` | 只删除非活动版本。需要交互确认或 `--yes` / `-y`，非交互无确认必须拒绝。 |
@@ -57,7 +58,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 3. **选择策略。** 未检测到 Desktop 可继续操作。只有日志明确空闲才允许自动停止。有活动或不确定时，交互终端接受 `1/2/3` 或 `kill/safe/wait`。无效输入、EOF 或非交互且未指定策略均取消。初判空闲后出现活动或不确定状态，无显式策略时必须恢复已挂起的进程并报错。
 4. **等待和取消。** `--timeout` 只适用于 `safe` / `wait`，限制轮询休眠不超过剩余时间。在等待循环、冻结前和最终终止前复查期限及 Ctrl+C。超时或取消时不开始终止，不改 profile。用 `InterruptGuard` 保护冻结和文件变更，传播注册、恢复及清理失败。已经发出终止请求后无法恢复已终止进程。
 5. **冻结后复核。** 先根后子，使用 `NtSuspendProcess`，首次挂起、恢复和终止都要在同一操作句柄上核对创建时间。冻结后重新枚举，要求 PID 与创建时间集合双向一致，再读取日志确认条件仍满足。树变化时先恢复再重试或报错。提前退出必须恢复，部分恢复失败时只重试失败的进程。
-6. **终止与切换。** `kill` 不等工作结束。`safe` / `wait` 条件满足后同样用 `TerminateProcess` 强制结束。部分失败只能恢复未终止的进程，不可报告整个 Desktop 已恢复。确认原进程均已退出，检查新 Desktop，入口变更前再复查。发现重启则放弃。切换失败可能留下“Desktop 已停、profile 未变”。完成后由用户手动重开。
+6. **终止与切换。** `kill` 不等工作结束。`safe` / `wait` 条件满足后同样用 `TerminateProcess` 强制结束。部分失败只能恢复未终止的进程，不可报告整个 Desktop 已恢复。确认原进程均已退出，检查新 Desktop，入口变更前再复查。发现重启则放弃。切换失败可能留下“Desktop 已停、profile 未变”。仅 `use` 切换成功后按第 7 节尝试重启，其他命令由用户手动重开。
 
 ## 5. 日志重放和安全判定
 
@@ -65,6 +66,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 - 用 Desktop 创建时间的毫秒值作为本次工作起点，不额外计入启动前几秒。旧进程遗留的未闭合记录仅作历史提示。自动恢复会话产生的新活动必须重新计入。
 - `tool/call` 必须等匹配的 `tool/result`。不能用回合或步骤切换清空工具调用。未闭合的当前标记被覆盖时按不确定处理。改事件规则时一并检查 `SessionState::apply`、`live_work`、工作汇总、`describe_work` 和测试样例。
 - 文件身份改变或截短时从头重放，不能只凭首尾指纹把新文件视为追加。轮询时即使长度和修改时间相同也要核对已读内容的首尾。冻结后从头重放所有日志，防止遗漏只改写中间的事件。保留原有活动状态直到重读成功。已知活动或不确定的日志消失、清空时必须阻断判定，直至恢复、超时或取消。
+- 对照 0.3.0-rc.5 的 v4 事件，已知的消息、请求和元数据记录不清除活动标记。审批、上下文压缩和 PTC 子工具分别按 `id`、`compactionId`、`subCallId` 配对，当前未结束项计入 `operations`，同时阻止自动停止、safe 和 wait。不得按命名空间或 `ignorable` 跳过未知事件。
 - **safe** 要求没有在途工具、运行中的后台作业、排队消息、不确定会话和扫描警告。允许回合或步骤未结束，终止会丢掉后续内存进度，已落盘的工具结果和文件仍在。
 - **wait** 另要求所有回合和步骤已结束。等待期间新增的消息也要计入。
 - 以上均为磁盘日志的启发式重放。DSH 升级可能改变事件，完全脱离日志的独立后台子进程无法靠重放跟踪。用户文档须保留这些边界。
@@ -78,11 +80,14 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 | `src/link.rs`、`src/store.rs` | 链接类型与共享违规、接管、空目录复制、链接重定向、大小写、替换失败和回滚 |
 | `src/process.rs`、`src/busy.rs` | 创建时间、父子关系、冻结集合、恢复、取消、超时、冻结后注入新活动 |
 | `src/log.rs` | 多帧和尾部、历史状态、事件缺失、日志消失与轮转 |
-| `tests/cli_switching.rs` | Windows CLI、PowerShell 假 Desktop、临时 profile 的实际内容与进程存活状态 |
+| `src/plugin.rs`、`plugin/dvm-bridge.mjs` | profile 兼容性与安装回滚，Agent、作业、消息、持久化、撤销和清理 |
+| `src/bridge.rs`、`src/bridge/` | 当前用户管道、票据、身份核对、协议状态和异常断开 |
+| `tests/cli_switching.rs`、`tests/fake-host.mjs` | Windows CLI、PowerShell 假 Desktop、Node 假 Host、临时 profile 的实际内容与进程存活状态 |
 
-使用 Rust stable **1.95+**（edition 2024，锁定的 `sysinfo 0.40.5` 要求 1.95）、MSVC Build Tools 的 C++ 工具链和 Windows SDK。依赖见 `Cargo.toml` 和 `Cargo.lock`，保持精简。修改切换、冻结或日志状态机，以及升级依赖后，都要在 Windows 上跑完整检查。
+插件单测和假 Host 联测使用 Node.js 24+。使用 Rust stable **1.95+**（edition 2024，锁定的 `sysinfo 0.40.5` 要求 1.95）、MSVC Build Tools 的 C++ 工具链和 Windows SDK。依赖见 `Cargo.toml` 和 `Cargo.lock`，保持精简。修改切换、冻结或日志状态机，以及升级依赖后，都要在 Windows 上跑完整检查。
 
 ```powershell
+node plugin/dvm-bridge.test.mjs
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
@@ -98,25 +103,24 @@ cargo build --release
 
 推送 `main` 或手动运行 `.github/workflows/windows.yml` 会在 Windows x64 上检查、测试、构建并生成构建附件。发布前同步修改 `Cargo.toml` 与 `Cargo.lock` 中 dvm 的版本号，确认目标提交的 Windows 检查通过后，再推送对应的附注标签（例如 `v0.1.2`）。标签附注用作发布说明，只列已交付内容。推送版本标签会重新校验版本并构建，通过后自动创建 GitHub Release，上传 `dvm.exe` 和 `dvm.exe.sha256`。发布后核对附件与摘要。
 
-## 7. 待实现：Desktop 协作插件、连接桥与切换后重启
+## 7. Desktop 协作插件、连接桥与切换后重启
 
-**以下仅为设计草案，v0.1.2 未实现。** 当前 `use` 仍按第 4、5 节重放磁盘日志、停止 Desktop 和切换链接，用户手动重开。下列消息、插件名和命令均不能作为现有接口使用。
+本节描述当前源码，未包含在 v0.1.2 发布版中。已对照官方 Windows x64 Desktop 0.3.0-rc.5 随附的 app-boot、Cordis 4.2.1、Agent、Jobs 和会话持久化实现。升级时先核对发行包，不能仅凭上游开发分支确认兼容。dev 保留原有 Unix 日志停止流程，命名管道和重启仅在 Windows 启用。
 
-### 安装和分工
+### 安装与卸载
 
-- 拟通过官方 Desktop profile 插件机制安装 `dvm-bridge`。首次接管时检查兼容性，完全退出 Desktop 后安装，下次启动加载。克隆后核对插件能否独立加载，已有版本提供单独安装和移除途径。不注入进程，不改 DSH 安装目录。
-- Rust CLI 持有版本库锁，负责目标预检、进程身份验证、超时和取消、停止进程、切换与回滚。插件只观察和短暂保持 Agent 的执行边界，不改版本目录、不结束进程。
-- 连接桥拟使用仅限当前用户的 Windows 命名管道。握手核对协议版本、Host 进程身份及所属 Desktop 树、`DSH_HOME`、活动 profile 和请求 ID，拒绝错误实例或过期通知。插件随 Desktop 加载，仅在收到请求时启用等待逻辑，dvm 无需常驻。
+- `init` / `adopt` 在停止前检查真实目录的 `package.json`。仅当 `dsh.profile.bundles` 同时含 `@deepseek-ai/dsh-base` 和 `@deepseek-ai/dsh-desktop-host` 时预检并自动安装。未识别时保留接管能力并提示跳过。确认停止并接管成功后再安装，插件安装失败单独说明已接管的版本。
+- 版本库锁和 Ctrl+C 保护覆盖插件变更。独立安装和移除要求先完全退出 Desktop。在真实版本根目录写入内嵌的 `dvm-bridge.mjs`，通过 `cordis.patch.yml` 的相对路径加载，下次启动生效。支持缺失、模板空列表和能无损追加的块列表。拒绝链接、YAML 别名、配置冲突和修改过的插件。单文件同目录暂存发布，第二步失败回滚第一步。移除保留用户配置。克隆后与 `status` 核对脚本及加载项，不能据此推断插件已运行。
 
-### 一次切换
+### 协作等待
 
-1. 用户执行 `dvm use NAME`，沿用目标预检和忙碌策略。已激活时无操作。`kill` 沿用外部终止路径。`safe` / `wait` 发送等待请求，提示“等待 Agent 到达安全点”或“等待当前任务完成”，显示“按 Ctrl+C 取消”。等待期间不再要求第二次确认。
-2. 插件先枚举已有 Agent，再持续跟踪创建、销毁和状态变化，避免漏掉子 Agent。检查所有相关会话的后台作业、无归属作业、两类 inbox 队列及已领取但尚未处理的消息。处理相互依赖时避免暂停被其他任务等待的 Agent。
-3. `safe` 候选钩子为异步 `agent/pre-step`，满足安全条件后暂缓下一步骤，空闲 Agent 也要覆盖。`wait` 观察 `agent/status`，在真正空闲时同步尝试 `runMaintenance()`，保持到本次请求结束。维护期间新消息仍能入队，不能只凭 `idle` 或单个 `turn/end` 放行。
-4. 条件满足后，验证会话写入已排空并发送 `READY` 唤醒 CLI，短暂保持执行边界。新活动使就绪失效时撤销通知，释放必要的保持并继续等待。CLI 复核请求、进程身份、取消和期限，随后停止原树、确认退出、切换并校验入口。不得把一次通知视为全局锁或事务性 checkpoint。
-5. 拟仅在本次 `use` 确实停止了原 Desktop 且切换成功后，使用已核实的启动路径重新打开。原本未运行则保持关闭。若切换失败，只有确认原入口已恢复才考虑重开原环境。启动失败应分别报告已切换的版本和启动错误。`--no-restart` 仅为备选设计。
-6. 等待时 Ctrl+C、超时、管道断开、CLI 异常退出或插件卸载都要释放保持并清理监听器。插件缺失、协议不兼容、状态不确定或持久化失败时明确报错，禁止静默降级为 `kill`。保留日志诊断能力。
+1. 仅 `use` / `switch` 在 Desktop 运行且显式或交互选择 `safe` / `wait` 时要求插件，即使初判空闲也要握手。无显式策略且日志确认空闲时仍执行第 4 节自动停止。`kill`、接管及复制沿用外部停止流程。
+2. CLI 选择唯一的 Desktop Host，独占当前用户可访问且拒绝远程连接的 Windows 命名管道 `\\.\pipe\dvm-bridge-v1-<Host PID>`。独占创建 `$DSH_HOME/.dvm-bridge-<Host PID>.ticket`，写入随机请求 ID，随句柄关闭删除。插件每 500 ms 检查票据，只有收到合法请求才启用等待。核对管道客户端 PID、创建时间、原进程树、协议版本、请求 ID、真实 home 和活动 profile。握手最多 5 秒，受总期限约束。
+3. UTF-8 JSONL 每行最多 16 KiB。每个连接一次 `WAIT`，回复 `HELLO` 后可反复 `READY` / `REVOKE`。`ERROR`、错序、旧请求、断开、Host 更换或持久化失败时取消，不降级。CLI 等待时提示 Ctrl+C，无二次确认。管道检查间隔最多 50 ms，收到就绪提前复查日志。
+4. 插件订阅生命周期、状态、消息、会话和作业事件，枚举已有 Agent，核对所有会话、已见 owner 与无归属作业、两类 inbox。`safe` 只在其余 Agent 空闲且未领取待处理消息时暂缓最后一个运行者的 `agent/pre-step`。`wait` 要求全部空闲。两者都用 `runMaintenance` 同步保持空闲 Agent。会话和持久化服务均排空后再复查并通知。新工作撤销就绪并释放保持，断连、超时、取消和卸载清理监听器。
+5. 插件就绪不替代日志判定。冻结后重放日志并再次检查管道、身份、期限和取消。日志阻塞时释放保持再试。仍按第 4 节确认退出、切换、校验及回滚。强制关闭正在冻结进程的 CLI 仍可能留下挂起的进程。
+6. 仅本次 `use` 确实结束 Desktop 且切换成功后，复核入口和进程，再用已核实且锁定的主程序路径启动，保留 `DSH_HOME`，不重放旧参数。测试 marker、原本关闭、已激活、路径不明、切换失败或 `--no-restart` 时不启动。启动失败保留新入口，分别报告已切换版本与启动错误。
 
-### 原型验收
+### 验收
 
-先用隔离 profile 和假 Host 验证管道断连恢复、错误实例、过期通知、多个 Agent、等待期间的新消息、取消和重启失败。再核对目标 Windows Desktop 随附版本是否实际开放 [Agent 生命周期与步骤钩子](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/core.md)、[作业查询](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/jobs.md) 和 [会话持久化](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/persistence.md) 接口。验证前不要依赖上游开发分支的接口，也不要将本节写入已发布功能列表。
+隔离 profile 和假 Host 要覆盖实际管道、错误实例、旧通知、多个 Agent、维护期间的新消息、断开、取消、持久化异常和重启失败。核对发行包接口、运行 Node 假 Host 和 MSVC 交叉检查均不能替代 Windows 上的完整验证。

@@ -53,6 +53,8 @@ pub struct SessionState {
     pub jobs: BTreeMap<String, JobMark>,
     /// Foreground tool calls whose `tool/result` has not been recorded yet.
     pub calls: BTreeMap<String, CallMark>,
+    // Nested operations have their own IDs, independent of a tool call or turn.
+    operations: BTreeMap<(&'static str, String), i64>,
     /// Inbox queues by target ("next-turn", "next-step", ...).
     pub queues: BTreeMap<String, VecDeque<QueueItem>>,
     pub last_seq: Option<u64>,
@@ -256,6 +258,67 @@ impl SessionState {
                     queue.insert(start + i, QueueItem { at });
                 }
             }
+            "approval/asked"
+            | "approval/decided"
+            | "compaction/start"
+            | "compaction/end"
+            | "tool/ptc-dispatch-start"
+            | "tool/ptc-dispatch" => {
+                let (start, field) = match kind {
+                    "approval/asked" | "approval/decided" => ("approval/asked", "id"),
+                    "compaction/start" | "compaction/end" => ("compaction/start", "compactionId"),
+                    _ => ("tool/ptc-dispatch-start", "subCallId"),
+                };
+                let Some(id) = data[field].as_str().filter(|id| !id.is_empty()) else {
+                    self.problem
+                        .get_or_insert_with(|| format!("{kind} 缺少 {field}"));
+                    return;
+                };
+                let key = (start, id.to_owned());
+                if kind == start {
+                    if let Some(previous) = self.operations.insert(key, at) {
+                        self.note_displaced(previous);
+                    }
+                } else {
+                    self.operations.remove(&key);
+                }
+            }
+            // Desktop 0.3.0-rc.5 v4 transcript and metadata records. These
+            // never settle a call, inbox, job, approval, turn or step. Do not
+            // wildcard namespaces or trust an unfamiliar "ignorable" event.
+            "request/header"
+            | "request/context"
+            | "system/message"
+            | "developer/message"
+            | "user/message"
+            | "assistant/message"
+            | "assistant/attempt"
+            | "session/end-seed"
+            | "agent-preset/selected"
+            | "model/selection"
+            | "approval/policy"
+            | "permission/preset"
+            | "sandbox/mode"
+            | "plan/mode"
+            | "team/mode"
+            | "subagent/catalog"
+            | "subagent/descriptor"
+            | "session/title"
+            | "session/title-llm-request"
+            | "session-log-deepseek/delivery-accepted"
+            | "workspace-root/change"
+            | "workspace/changes"
+            | "compaction/prune"
+            | "compaction/summary"
+            | "llm/retry"
+            | "llm/retry-started"
+            | "feedback/record"
+            | "image/offload"
+            | "todo/write"
+            | "action-cards/decision"
+            | "deliverables/presented"
+            | "web/deepseek-search-llm-request"
+                if data.is_object() && seq.is_some() => {}
             other => {
                 self.problem
                     .get_or_insert_with(|| format!("无法识别的会话事件类型 '{other}'"));
@@ -303,7 +366,13 @@ impl SessionState {
             .flat_map(|q| q.iter())
             .filter(|item| item.at >= cutoff_ms)
             .count();
-        let historical = self.turn.is_some()
+        let operations = self
+            .operations
+            .values()
+            .filter(|&&at| at >= cutoff_ms)
+            .count();
+        let historical = !self.operations.is_empty()
+            || self.turn.is_some()
             || self.step.is_some()
             || !self.jobs.is_empty()
             || !self.calls.is_empty()
@@ -313,7 +382,8 @@ impl SessionState {
             && open_step.is_none()
             && jobs == 0
             && in_flight == 0
-            && pending == 0;
+            && pending == 0
+            && operations == 0;
         SessionWork {
             path: path.to_path_buf(),
             session_id: self.session_id.clone(),
@@ -321,6 +391,7 @@ impl SessionState {
             open_step,
             jobs,
             in_flight,
+            operations,
             pending,
             uncertain: problem.is_some() || pending_bytes > 0,
             problem,
@@ -339,6 +410,7 @@ pub struct SessionWork {
     pub jobs: usize,
     pub in_flight: usize,
     pub pending: usize,
+    pub operations: usize,
     pub uncertain: bool,
     pub problem: Option<String>,
     pub last_type: Option<String>,
@@ -354,6 +426,7 @@ impl SessionWork {
             || self.jobs > 0
             || self.in_flight > 0
             || self.pending > 0
+            || self.operations > 0
     }
 }
 
@@ -370,6 +443,7 @@ pub struct WorkTotals {
     pub jobs: usize,
     pub in_flight_calls: usize,
     pub pending: usize,
+    pub operations: usize,
     pub uncertain_sessions: usize,
     pub scan_warnings: usize,
 }
@@ -387,6 +461,7 @@ impl ScanSnapshot {
             t.jobs += w.jobs;
             t.in_flight_calls += w.in_flight;
             t.pending += w.pending;
+            t.operations += w.operations;
             if w.uncertain {
                 t.uncertain_sessions += 1;
             }
@@ -415,6 +490,7 @@ impl ScanSnapshot {
         t.in_flight_calls == 0
             && t.jobs == 0
             && t.pending == 0
+            && t.operations == 0
             && t.uncertain_sessions == 0
             && t.scan_warnings == 0
     }
@@ -426,6 +502,7 @@ impl ScanSnapshot {
             && t.jobs == 0
             && t.in_flight_calls == 0
             && t.pending == 0
+            && t.operations == 0
             && t.uncertain_sessions == 0
             && t.scan_warnings == 0
     }
@@ -924,6 +1001,7 @@ mod tests {
             jobs: 0,
             in_flight: 0,
             pending: 0,
+            operations: 0,
             uncertain: true,
             problem: None,
             last_type: None,
@@ -1064,6 +1142,42 @@ mod tests {
         let snap = monitor.scan(&root, 0);
         assert!(!snap.work[0].uncertain);
         assert!(!snap.is_complete(), "the turn is still open");
+    }
+
+    #[test]
+    fn transcript_records_never_settle_nested_operations() {
+        for (start, end, field) in [
+            ("approval/asked", "approval/decided", "id"),
+            ("compaction/start", "compaction/end", "compactionId"),
+            ("tool/ptc-dispatch-start", "tool/ptc-dispatch", "subCallId"),
+        ] {
+            let mut state = SessionState::default();
+            state.apply(&ev(start, 100, json!({(field):"a"})));
+            for kind in [
+                "request/header",
+                "user/message",
+                "assistant/message",
+                "session/title",
+            ] {
+                state.apply(&ev(kind, 101, json!({"message": "sample"})));
+            }
+            state.apply(&ev(end, 102, json!({(field):"b"})));
+            let snapshot = |state: &SessionState| ScanSnapshot {
+                work: vec![state.live_work(Path::new("x"), 100, 0)],
+                warnings: vec![],
+            };
+            let blocked = snapshot(&state);
+            assert!(blocked.has_live_work() && !blocked.is_safe_point() && !blocked.is_complete());
+            assert!(
+                state
+                    .live_work(Path::new("x"), 103, 0)
+                    .historical_without_current_process
+            );
+            state.apply(&ev(end, 104, json!({(field):"a"})));
+            assert!(snapshot(&state).is_complete());
+            state.apply(&ev(start, 105, json!({})));
+            assert!(snapshot(&state).work[0].uncertain);
+        }
     }
 
     #[test]
