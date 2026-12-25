@@ -442,6 +442,30 @@ fn verify_profile_link(paths: &Paths, name: &str) -> Result<(), String> {
     }
 }
 
+/// The empty directory is the complete version. One exclusive mkdir publishes
+/// it without a source profile, staging files or a cleanup path.
+pub fn create_empty_version(
+    paths: &Paths,
+    name: &str,
+    before_create: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    validate_name(name)?;
+    if version_occupied(paths, name)? {
+        return Err(format!("版本 '{name}' 已存在或被占用，请换一个名字"));
+    }
+    // Creating the missing target of a dangling junction would activate it.
+    if let CurrentProfile::DanglingLink(target) =
+        current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))?
+        && version_name_for_target(paths, &target).is_some_and(|n| n.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "desktop 的悬空链接已指向 '{name}'，请先修复入口或换一个名字"
+        ));
+    }
+    before_create()?;
+    fs::create_dir(paths.version(name)).map_err(|e| format!("无法创建空白版本 '{name}': {e}"))
+}
+
 pub fn create_version<F>(
     paths: &Paths,
     name: &str,
@@ -935,6 +959,57 @@ mod tests {
         fs::create_dir_all(&p.profile).unwrap();
         fs::write(p.profile.join("marker.txt"), "original").unwrap();
         p
+    }
+
+    #[test]
+    fn empty_version_needs_no_source_and_can_be_activated_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        p.ensure_store().unwrap();
+        create_empty_version(&p, "fresh", || Ok(())).unwrap();
+        assert_eq!(current_profile(&p).unwrap(), CurrentProfile::Missing);
+        assert_eq!(list_versions(&p).unwrap(), ["fresh"]);
+        assert!(version_exists(&p, "fresh"));
+        assert!(fs::read_dir(p.version("fresh")).unwrap().next().is_none());
+        switch_to(&p, "fresh", || Ok(())).unwrap();
+        assert!(current_profile(&p).unwrap().is_active("fresh"));
+        assert!(fs::read_dir(&p.profile).unwrap().next().is_none());
+        link::remove_dir_link(&p.profile).unwrap();
+    }
+
+    #[test]
+    fn empty_version_rejects_cancellation_collisions_and_dangling_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        p.ensure_store().unwrap();
+        assert!(create_empty_version(&p, "../bad", || Ok(())).is_err());
+        assert!(create_empty_version(&p, "cancelled", || Err("取消".into())).is_err());
+        assert!(fs::read_dir(&p.versions).unwrap().next().is_none());
+
+        let target = p.version("fresh");
+        assert!(
+            create_empty_version(&p, "fresh", || {
+                fs::write(&target, "keep").unwrap();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        fs::remove_file(&target).unwrap();
+
+        fs::create_dir(&target).unwrap();
+        link::create_dir_link(&target, &p.profile).unwrap();
+        link::create_dir_link(&target, &p.version("occupied")).unwrap();
+        fs::remove_dir(&target).unwrap();
+        assert!(create_empty_version(&p, "occupied", || Ok(())).is_err());
+        assert!(create_empty_version(&p, "fresh", || Ok(())).is_err());
+        assert!(!target.exists());
+        assert!(matches!(
+            current_profile(&p).unwrap(),
+            CurrentProfile::DanglingLink(_)
+        ));
+        link::remove_dir_link(&p.profile).unwrap();
+        link::remove_dir_link(&p.version("occupied")).unwrap();
     }
 
     #[test]

@@ -43,8 +43,8 @@ use crate::log::LogMonitor;
 use crate::paths::{Paths, StoreLock, is_path_within, print_paths};
 use crate::process::DshFinder;
 use crate::store::{
-    CurrentProfile, adopt_current, create_version, current_profile, list_versions, remove_version,
-    rename_version, switch_to, version_exists, version_occupied,
+    CurrentProfile, adopt_current, create_empty_version, create_version, current_profile,
+    list_versions, remove_version, rename_version, switch_to, version_exists, version_occupied,
 };
 use crate::util::{display_path, validate_name};
 
@@ -120,6 +120,12 @@ enum Commands {
         stop: StopArgs,
     },
 
+    /// 创建空白 profile，不复制插件、设置或 API 密钥，不激活也不停止 Desktop
+    ///
+    /// 新版本是空目录，不安装 dvm-bridge。切换后由 Desktop 首次启动时初始化。
+    /// DSH_HOME 和环境变量中的全局 API 配置仍可用。用 dvm use <名字> 激活。
+    New { name: String },
+
     /// 从当前 profile 或指定来源复制出新版本，保留目录链接并核对 dvm-bridge
     #[command(visible_alias = "clone")]
     Create {
@@ -192,6 +198,7 @@ fn run(cli: Cli) -> Result<(), String> {
             no_restart,
         } => cmd_use(&paths, &name, &stop, no_restart),
         Commands::Plugin { action } => cmd_plugin(&paths, action),
+        Commands::New { name } => cmd_new(&paths, &name),
         Commands::Create { name, from, stop } => cmd_create(&paths, &name, from.as_deref(), &stop),
         Commands::List => cmd_list(&paths),
         Commands::Current => cmd_current(&paths),
@@ -378,6 +385,16 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs, no_restart: bool) -> Resu
         }
         println!("请手动启动 DeepSeek Harness Desktop 加载 '{name}'。");
     }
+    Ok(())
+}
+
+fn cmd_new(paths: &Paths, name: &str) -> Result<(), String> {
+    validate_name(name)?;
+    let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
+    let interrupt = InterruptGuard::arm_fresh()?;
+    create_empty_version(paths, name, || interrupt.check())?;
+    println!("已创建空白版本 '{name}'，未安装插件，未复制设置或 API 密钥。");
+    println!("DSH 全局 API 配置仍可用。运行 dvm use {name} 切换过去。");
     Ok(())
 }
 

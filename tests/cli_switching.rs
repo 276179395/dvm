@@ -302,6 +302,54 @@ fn assert_still_waiting(child: &mut Child, stderr_so_far: &str) {
 }
 
 #[test]
+fn new_keeps_busy_desktop_and_credentials_untouched() {
+    let env = Env::new(&format!("DVM_NEW_{}", std::process::id()));
+    let active = env.version("default");
+    assert!(active.join("dvm-bridge.mjs").is_file());
+    let global = env.home.join(".credentials.yaml");
+    fs::write(&global, "global-fixture").unwrap();
+    fs::write(active.join(".env"), "DEEPSEEK_API_KEY=test-only").unwrap();
+    let mut fake = FakePid::spawn(&env);
+    append_busy(&session_path(&env), now_ms());
+
+    let out = env.run(&["new", "fresh"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let fresh = env.version("fresh");
+    assert!(fs::symlink_metadata(&fresh).unwrap().is_dir());
+    assert!(fs::read_dir(&fresh).unwrap().next().is_none());
+    assert!(!env.run(&["new", "FRESH"]).status.success());
+    assert!(
+        !env.run(&["new", "other", "--from", "default"])
+            .status
+            .success()
+    );
+    assert!(
+        !env.run(&["new", "other", "--on-busy", "kill"])
+            .status
+            .success()
+    );
+    assert!(!env.version("other").exists());
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+    assert_eq!(fs::read_to_string(&global).unwrap(), "global-fixture");
+    assert_eq!(
+        fs::read_to_string(active.join(".env")).unwrap(),
+        "DEEPSEEK_API_KEY=test-only"
+    );
+
+    drop(fake);
+    let out = env.run(&["use", "fresh"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let entry = env.home.join("profiles/desktop");
+    assert_eq!(
+        fs::canonicalize(&entry).unwrap(),
+        fs::canonicalize(&fresh).unwrap()
+    );
+    assert!(fs::read_dir(&entry).unwrap().next().is_none());
+    assert_eq!(fs::read_to_string(&global).unwrap(), "global-fixture");
+}
+
+#[test]
 fn kill_stops_busy_desktop_tree_and_switches() {
     let marker = format!("DVM_TEST_MARKER_KILL_{}", std::process::id());
     let env = Env::new(&marker);

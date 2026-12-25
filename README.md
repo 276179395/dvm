@@ -4,7 +4,7 @@
 
 它的用法类似 nvm / pyenv：安装多个版本，选一个作为当前版本。区别是 dvm 管理的是 Desktop profile 目录，不负责安装或升级 DSH 本体。dvm 不是 DSH 官方组件，不修改 DSH 程序。
 
-> 本文对应当前源码。已发布的 v0.1.2 不包含协作插件和自动重启。使用这些功能请按第 6 节构建，或确认下载的版本提供 `dvm plugin --help`。
+> 本文对应当前源码。已发布的 v0.1.2 不包含 `new`、协作插件和自动重启。使用这些功能请按第 6 节构建，或通过 `dvm --help` 确认下载的版本支持相应命令。
 >
 > 目前仅支持 **Windows 10/11 x64**，使用 NTFS junction，不需要管理员权限或开发者模式。
 
@@ -67,7 +67,22 @@ dvm current    # 输出 default
 
 `init` 不是备份命令：它接管的是当前唯一的真实目录。若需要保留一份独立副本，接管后用 `dvm create`。
 
-### 1.3 创建一个可切换的变体：`create`
+### 1.3 创建空白版本或复制已有版本
+
+**从空白开始用 `new`。** 例如，创建一个名为 `fresh` 的版本。
+
+```powershell
+dvm new fresh
+dvm use fresh
+```
+
+`new` 只创建一个空目录，不复制任何插件、设置、API 地址或密钥，也不安装 `dvm-bridge`。它不会停止 Desktop 或切换当前版本。名字已被占用，或创建后会使入口的悬空链接生效时，命令会拒绝创建。
+
+切换后，Desktop 首次启动时会[初始化所需文件](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md)。**全局 API 配置仍然共享**，包括 [DSH 的凭据文件和环境变量](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/credentials/credentials-local/README.md)。新版本仍可能使用已有的全局密钥。
+
+要从空白版本切回其他版本，可以先完全退出 Desktop，再运行 `dvm use default`。如需在 Desktop 运行时使用 `safe` 或 `wait`，请在首次启动初始化后完全退出 Desktop，执行 `dvm plugin install fresh`，再打开 Desktop。
+
+**需要保留已有插件和设置时用 `create`。**
 
 ```powershell
 # 从 default 复制出一个独立版本 work；新版本不会自动激活
@@ -94,6 +109,7 @@ dvm use default
 | --- | --- |
 | `dvm init [名字]` / `dvm adopt <名字>` | 接管尚未受管的真实 `desktop` 目录；名字默认 `default`。已经是链接或不存在时报错。 |
 | `dvm use <名字>` / `dvm switch <名字>` | 把 `desktop` 链接切到已有版本。版本不存在等错误会在结束 Desktop **之前**检查；已激活时是无操作。默认尝试重开本次结束的 Desktop。加 `--no-restart` 可保持关闭。 |
+| `dvm new <名字>` | 创建空白版本，不复制插件、设置或密钥，不停止 Desktop，不激活。保留全局配置。 |
 | `dvm create <名字> [--from <来源>]` / `dvm clone ...` | 从当前 profile 或指定来源复制一个新版本；来源可以是版本名，也可以是路径。新版本不会自动激活。 |
 | `dvm plugin install <名字>` / `dvm plugin remove <名字>` | 安装或移除指定版本的协作插件。先完全退出 Desktop。 |
 | `dvm list` / `dvm ls` | 列出所有版本，`*` 标出当前版本；未接管的真实目录、悬空或未知链接也会显示。 |
@@ -137,7 +153,7 @@ dvm plugin remove work        # 仅在需要卸载时运行
   sessions\                 由 DSH 写入；dvm 只读取它来判断任务状态
 ```
 
-- `init` 建立入口链接，`use` 更换链接，`create` 只复制新版本，不改变当前入口。
+- `init` 建立入口链接，`use` 更换链接。`new` 创建空目录，`create` 复制已有目录，两者都不改变当前入口。
 - `rename`、`remove` 不允许作用于当前激活的版本。想删除 `work`，先 `dvm use default` 或另一个版本。
 - 切换后已经在内存中的旧 Desktop 进程不会热更新；请等待命令完成，按终端提示确认是否需要手动打开 Desktop。
 
