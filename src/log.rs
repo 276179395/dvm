@@ -491,11 +491,14 @@ impl Cache {
             }
         }
         if self.compressed {
-            self.pending.extend_from_slice(&buf);
+            if self.pending.is_empty() {
+                self.pending = buf;
+            } else {
+                self.pending.extend_from_slice(&buf);
+            }
             self.drain_frames();
         } else {
-            self.line_buf.extend_from_slice(&buf);
-            self.drain_lines();
+            self.read_lines(&buf);
         }
         Ok(())
     }
@@ -546,8 +549,7 @@ impl Cache {
             match decompress(&rest[..size]) {
                 Ok(out) => {
                     consumed += size;
-                    self.line_buf.extend_from_slice(&out);
-                    self.drain_lines();
+                    self.read_lines(&out);
                 }
                 Err(e) => {
                     failure = Some(format!(
@@ -559,7 +561,8 @@ impl Cache {
             }
         }
         if consumed > 0 {
-            self.pending.drain(..consumed);
+            // Don't retain the entire file allocation for every cached session.
+            self.pending = self.pending[consumed..].to_vec();
         }
         if let Some(failure) = failure
             && self.state.problem.is_none()
@@ -568,10 +571,21 @@ impl Cache {
         }
     }
 
-    fn drain_lines(&mut self) {
-        while let Some(pos) = self.line_buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.line_buf.drain(..=pos).collect();
-            let trimmed = trim_ascii(&line[..line.len().saturating_sub(1)]);
+    fn read_lines(&mut self, bytes: &[u8]) {
+        // Borrow complete lines in place. Only a line spanning reads or
+        // frames needs copying. Draining the front per line was quadratic.
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let Some(line) = part.strip_suffix(b"\n") else {
+                self.line_buf.extend_from_slice(part);
+                break;
+            };
+            let mut prefix = std::mem::take(&mut self.line_buf);
+            let trimmed = if prefix.is_empty() {
+                trim_ascii(line)
+            } else {
+                prefix.extend_from_slice(line);
+                trim_ascii(&prefix)
+            };
             if trimmed.is_empty() {
                 continue;
             }
@@ -991,6 +1005,50 @@ mod tests {
         s.apply(&ev("turn/end", now + 7, json!({"turn": 1})));
         assert!(snap(&s, now).is_complete());
         assert!(snap(&s, now).is_safe_point());
+    }
+
+    #[test]
+    fn replay_only_buffers_incomplete_lines_across_appends_and_frames() {
+        use std::io::Write;
+        for compressed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(if compressed {
+                "session.v4.jsonl.zstd"
+            } else {
+                "session.v4.jsonl"
+            });
+            let mut file = File::create(&path).unwrap();
+            let mut append = |bytes: &[u8]| {
+                if compressed {
+                    file.write_all(&zstd::bulk::compress(bytes, 1).unwrap())
+                        .unwrap();
+                } else {
+                    file.write_all(bytes).unwrap();
+                }
+            };
+            let start = ev("job/registered", 100, json!({"jobId":"任务"}));
+            let end = ev("job/settled", 101, json!({"jobId":"任务"}));
+            let history = format!("{start}\r\n{end}\n").repeat(4096);
+            let line = start.to_string();
+            let split = line.find('任').unwrap() + 1;
+            let (head, tail) = line.as_bytes().split_at(split);
+            append(&[history.as_bytes(), head].concat());
+            let mut m = LogMonitor::new();
+            let first = m.scan(dir.path(), 0);
+            assert!(!first.is_safe_point() && first.totals().jobs == 0);
+            assert_eq!(m.caches[&path].line_buf, head);
+            append(tail);
+            assert!(!m.scan(dir.path(), 0).is_safe_point());
+            append(b"\r\n\n");
+            let busy = m.scan(dir.path(), 0);
+            assert_eq!(busy.totals().jobs, 1);
+            assert_eq!(busy.totals().uncertain_sessions, 0);
+            append(format!("{end}\n").as_bytes());
+            assert!(m.scan(dir.path(), 0).is_complete());
+            assert!(m.rescan_frozen(dir.path(), 0).is_complete());
+            assert_eq!(m.caches[&path].pending.capacity(), 0);
+            assert_eq!(m.caches[&path].line_buf.capacity(), 0);
+        }
     }
 
     #[test]
