@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::link::{self, LinkState};
-use crate::paths::{Paths, canonical_or_absolute};
+use crate::paths::{Paths, canonical_or_absolute, is_path_within};
 use crate::util::{display_path, now_ms, validate_name};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,14 +45,16 @@ pub fn current_profile(paths: &Paths) -> io::Result<CurrentProfile> {
         LinkState::DirLink(target) => {
             let abs_target = resolve_link_target(&paths.profile, &target);
             if let Some(name) = version_name_for_target(paths, &abs_target)
-                && version_exists(paths, &name)
+                && matches!(link::inspect(&paths.version(&name))?, LinkState::RealDir)
             {
                 return Ok(CurrentProfile::Managed(name));
             }
-            if fs::metadata(&abs_target).is_ok() {
-                Ok(CurrentProfile::UnmanagedLink(abs_target))
-            } else {
-                Ok(CurrentProfile::DanglingLink(abs_target))
+            match fs::metadata(&abs_target) {
+                Ok(_) => Ok(CurrentProfile::UnmanagedLink(abs_target)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Ok(CurrentProfile::DanglingLink(abs_target))
+                }
+                Err(e) => Err(e),
             }
         }
     }
@@ -84,6 +86,29 @@ fn version_name_for_target(paths: &Paths, target: &Path) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Also protect an unmanaged entry inside a version, and a dangling entry
+/// that would silently become active when a new directory is published.
+pub fn ensure_inactive(paths: &Paths, name: &str) -> Result<(), String> {
+    let current = current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))?;
+    if current.is_active(name) {
+        return Err(format!("版本 '{name}' 正在使用中；请先切换到其他版本"));
+    }
+    if let LinkState::DirLink(target) = link::inspect(&paths.profile).map_err(|e| e.to_string())? {
+        let target = resolve_link_target(&paths.profile, &target);
+        let version = paths.version(name);
+        // An internal junction can resolve outside the version while the
+        // desktop entry still depends on the path through that version.
+        if strip_prefix_ci(&normalize_lexical(&target), &normalize_lexical(&version)).is_some()
+            || is_path_within(&target, &version)
+        {
+            return Err(format!(
+                "desktop 入口指向版本 '{name}' 或其子目录，请先用 dvm use 切换到其他版本"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn list_versions(paths: &Paths) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     let rd = match fs::read_dir(&paths.versions) {
@@ -100,7 +125,7 @@ pub fn list_versions(paths: &Paths) -> io::Result<Vec<String>> {
             continue;
         }
         // Versions are real directories. Do not follow a directory link.
-        if matches!(link::inspect(&entry.path()), Ok(LinkState::RealDir)) {
+        if matches!(link::inspect(&entry.path())?, LinkState::RealDir) {
             names.push(name);
         }
     }
@@ -108,8 +133,10 @@ pub fn list_versions(paths: &Paths) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-pub fn version_exists(paths: &Paths, name: &str) -> bool {
-    matches!(link::inspect(&paths.version(name)), Ok(LinkState::RealDir))
+pub fn version_exists(paths: &Paths, name: &str) -> Result<bool, String> {
+    link::inspect(&paths.version(name))
+        .map(|state| matches!(state, LinkState::RealDir))
+        .map_err(|e| format!("无法检查版本 '{name}': {e}"))
 }
 
 /// True if anything (real directory, file, or link) already occupies the
@@ -164,7 +191,7 @@ fn unique_sibling(base: &Path, tag: &str) -> Result<PathBuf, String> {
     Err(format!("无法在 {} 分配临时路径", display_path(base)))
 }
 
-fn remove_owned_tree(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_owned_tree(path: &Path) -> io::Result<()> {
     match link::inspect(path)? {
         LinkState::Missing => Ok(()),
         LinkState::RealDir => fs::remove_dir_all(path),
@@ -211,7 +238,7 @@ where
     F: FnMut() -> Result<(), String>,
 {
     validate_name(name)?;
-    if version_exists(paths, name) || version_occupied(paths, name)? {
+    if version_occupied(paths, name)? {
         return Err(format!("版本 '{name}' 已存在或被占用"));
     }
     match link::inspect(&paths.profile)
@@ -235,19 +262,24 @@ where
         .ensure_store()
         .map_err(|e| format!("无法创建版本库: {e}"))?;
     let version = paths.version(name);
-    before_change()?;
-
+    // Prepare the junction away from the live entry. junction::create can
+    // leave an empty directory behind when setting the reparse point fails.
+    let incoming = prepare_link(paths, &version, "incoming")?;
+    if let Err(e) = before_change() {
+        return Err(cleanup_link_error(&incoming, e));
+    }
     match fs::rename(&paths.profile, &version) {
         Ok(()) => {
-            if let Err(e) = link::create_dir_link(&version, &paths.profile) {
+            if let Err(e) = link::move_dir_link(&incoming, &paths.profile) {
                 let rollback = fs::rename(&version, &paths.profile);
-                return Err(match rollback {
-                    Ok(()) => format!("无法创建 profile 链接: {e}；原目录已恢复"),
+                let message = match rollback {
+                    Ok(()) => format!("无法安装 profile 链接: {e}；原目录已恢复"),
                     Err(re) => format!(
-                        "无法创建 profile 链接: {e}；也无法恢复原目录: {re}。原目录保留在 {}",
+                        "无法安装 profile 链接: {e}；也无法恢复原目录: {re}。原目录保留在 {}",
                         display_path(&version)
                     ),
-                });
+                };
+                return Err(cleanup_link_error(&incoming, message));
             }
             if let Err(e) = verify_profile_link(paths, name)
                 .and_then(|()| rebase_moved_links(&paths.profile, &version))
@@ -273,9 +305,36 @@ where
             })
         }
         Err(rename_error) if rename_error.kind() == io::ErrorKind::CrossesDevices => {
+            if let Err(e) = link::remove_dir_link(&incoming) {
+                return Err(format!(
+                    "无法清理临时链接 {}: {e}；原目录未改动",
+                    display_path(&incoming)
+                ));
+            }
             cross_device_adopt(paths, name, &version, &mut before_change)
         }
-        Err(e) => Err(format!("无法把 profile 移入版本库: {e}")),
+        Err(e) => Err(cleanup_link_error(
+            &incoming,
+            format!("无法把 profile 移入版本库: {e}"),
+        )),
+    }
+}
+
+fn prepare_link(paths: &Paths, version: &Path, tag: &str) -> Result<PathBuf, String> {
+    let temp = unique_sibling(paths.profile_parent(), tag)?;
+    link::create_dir_link(version, &temp).map_err(|e| {
+        format!(
+            "无法准备临时链接 {}: {e}；请检查该临时路径是否残留空目录",
+            display_path(&temp)
+        )
+    })?;
+    Ok(temp)
+}
+
+fn cleanup_link_error(temp: &Path, message: String) -> String {
+    match link::remove_dir_link(temp) {
+        Ok(()) => message,
+        Err(e) => format!("{message}；清理临时链接 {} 失败: {e}", display_path(temp)),
     }
 }
 
@@ -288,7 +347,6 @@ fn cross_device_adopt<F>(
 where
     F: FnMut() -> Result<(), String>,
 {
-    let temp_link = unique_sibling(paths.profile_parent(), "incoming")?;
     let backup = unique_sibling(paths.profile_parent(), "oldprofile")?;
     fs::create_dir(version).map_err(|e| format!("无法创建跨卷版本目录: {e}"))?;
     let stats = copy_tree(&paths.profile, version).map_err(|e| {
@@ -301,16 +359,13 @@ where
             ),
         }
     })?;
-    if let Err(e) = link::create_dir_link(version, &temp_link) {
+    let temp_link = prepare_link(paths, version, "incoming").map_err(|e| {
         let cleanup = remove_owned_tree(version);
-        return Err(match cleanup {
-            Ok(()) => format!("无法准备 profile 链接: {e}"),
-            Err(re) => format!(
-                "无法准备 profile 链接: {e}；临时版本目录 {} 清理失败: {re}",
-                display_path(version)
-            ),
-        });
-    }
+        match cleanup {
+            Ok(()) => e,
+            Err(re) => format!("{e}；临时版本目录 {} 清理失败: {re}", display_path(version)),
+        }
+    })?;
     if let Err(e) = before_change() {
         let temp_cleanup = link::remove_dir_link(&temp_link);
         let version_cleanup = remove_owned_tree(version);
@@ -353,7 +408,7 @@ where
             ),
         });
     }
-    if let Err(e) = fs::rename(&temp_link, &paths.profile) {
+    if let Err(e) = link::move_dir_link(&temp_link, &paths.profile) {
         let rollback = fs::rename(&backup, &paths.profile);
         let temp_cleanup = link::remove_dir_link(&temp_link);
         let version_cleanup = remove_owned_tree(version);
@@ -426,8 +481,13 @@ where
 fn verify_profile_link(paths: &Paths, name: &str) -> Result<(), String> {
     match link::inspect(&paths.profile).map_err(|e| e.to_string())? {
         LinkState::DirLink(target) => {
-            let got = canonical_or_absolute(&resolve_link_target(&paths.profile, &target));
-            let want = canonical_or_absolute(&paths.version(name));
+            if !version_exists(paths, name)? {
+                return Err(format!("版本 '{name}' 已不存在或不再是真实目录"));
+            }
+            let got = fs::canonicalize(resolve_link_target(&paths.profile, &target))
+                .map_err(|e| format!("无法核对 profile 链接目标: {e}"))?;
+            let want = fs::canonicalize(paths.version(name))
+                .map_err(|e| format!("无法核对版本 '{name}': {e}"))?;
             if got == want {
                 Ok(())
             } else {
@@ -452,9 +512,10 @@ where
     F: FnMut() -> Result<(), String>,
 {
     validate_name(name)?;
-    if version_exists(paths, name) || version_occupied(paths, name)? {
+    if version_occupied(paths, name)? {
         return Err(format!("版本 '{name}' 已存在或被占用"));
     }
+    ensure_inactive(paths, name)?;
     let source_meta =
         fs::metadata(source).map_err(|e| format!("无法读取来源 {}: {e}", display_path(source)))?;
     if !source_meta.is_dir() {
@@ -483,7 +544,7 @@ where
             });
         }
     };
-    if let Err(e) = before_finalize() {
+    if let Err(e) = before_finalize().and_then(|()| ensure_inactive(paths, name)) {
         let cleanup = remove_owned_tree(&staging);
         return Err(match cleanup {
             Ok(()) => e,
@@ -511,7 +572,7 @@ where
 {
     validate_name(name)?;
     let target = paths.version(name);
-    if !version_exists(paths, name) {
+    if !version_exists(paths, name)? {
         return Err(match link::inspect(&target) {
             Ok(LinkState::Missing) => format!("版本 '{name}' 不存在"),
             Ok(_) => format!("版本 '{name}' 不是真实目录"),
@@ -540,14 +601,9 @@ where
         LinkState::DirLink(_) => Some(unique_sibling(paths.profile_parent(), "previous")?),
         _ => None,
     };
-    let temp = unique_sibling(paths.profile_parent(), "next")?;
-    link::create_dir_link(&target, &temp)
-        .map_err(|e| format!("无法创建替换用的 profile 链接: {e}"))?;
+    let temp = prepare_link(paths, &target, "next")?;
     if let Err(e) = before_replace() {
-        return Err(match link::remove_dir_link(&temp) {
-            Ok(()) => e,
-            Err(re) => format!("{e}；临时链接 {} 清理失败: {re}", display_path(&temp)),
-        });
+        return Err(cleanup_link_error(&temp, e));
     }
 
     if let Some(old) = &backup
@@ -583,8 +639,12 @@ where
     }
     if let Err(e) = verify_profile_link(paths, name) {
         if let Err(rem) = link::remove_dir_link(&paths.profile) {
+            let recovery = match &backup {
+                Some(old) => format!("旧链接未恢复，备份在 {}", display_path(old)),
+                None => "原入口不存在".into(),
+            };
             return Err(format!(
-                "{e}；移除新 profile 链接失败: {rem}；profile 可能仍指向新版本，请检查 {}",
+                "{e}；移除新 profile 链接失败: {rem}；{recovery}；请检查 {}",
                 display_path(&paths.profile)
             ));
         }
@@ -607,17 +667,16 @@ where
     Ok(SwitchOutcome { previous })
 }
 
-pub fn remove_version(paths: &Paths, name: &str) -> Result<(), String> {
+pub fn remove_version(
+    paths: &Paths,
+    name: &str,
+    recycle: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     validate_name(name)?;
-    if !version_exists(paths, name) {
+    if !version_exists(paths, name)? {
         return Err(format!("版本 '{name}' 不存在"));
     }
-    if current_profile(paths)
-        .map_err(|e| e.to_string())?
-        .is_active(name)
-    {
-        return Err(format!("版本 '{name}' 正在使用中；请先切换到其他版本"));
-    }
+    ensure_inactive(paths, name)?;
     // Never remove anything that is not the direct child we just validated.
     let version = paths.version(name);
     if !matches!(link::inspect(&version), Ok(LinkState::RealDir)) {
@@ -627,29 +686,23 @@ pub fn remove_version(paths: &Paths, name: &str) -> Result<(), String> {
     if parent != paths.versions {
         return Err("拒绝删除版本库之外的路径".into());
     }
-    remove_owned_tree(&version).map_err(|e| format!("无法删除 {}: {e}", display_path(&version)))
+    recycle(&version)
 }
 
 pub fn rename_version(paths: &Paths, old: &str, new: &str) -> Result<(), String> {
     validate_name(old)?;
     validate_name(new)?;
-    if !version_exists(paths, old) {
+    if !version_exists(paths, old)? {
         return Err(format!("版本 '{old}' 不存在"));
     }
-    if current_profile(paths)
-        .map_err(|e| e.to_string())?
-        .is_active(old)
-    {
-        return Err(format!(
-            "版本 '{old}' 正在使用中；请先切换到其他版本再重命名"
-        ));
-    }
+    ensure_inactive(paths, old)?;
     if old == new {
         return Ok(());
     }
-    if version_exists(paths, new) || version_occupied(paths, new)? {
+    if version_occupied(paths, new)? {
         return Err(format!("版本 '{new}' 已存在或被占用"));
     }
+    ensure_inactive(paths, new)?;
     let src = paths.version(old);
     let dst = paths.version(new);
     fs::rename(&src, &dst).map_err(|e| format!("无法重命名版本: {e}"))?;
@@ -851,8 +904,11 @@ fn copy_tree_as(src: &Path, dst: &Path, final_dst: &Path) -> io::Result<CopyStat
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let linked = create_file_link(&new_target, &destination).is_ok();
-        if !linked {
+        if let Err(e) = create_file_link(&new_target, &destination) {
+            // ERROR_PRIVILEGE_NOT_HELD can be distinct from PermissionDenied.
+            if e.kind() != io::ErrorKind::PermissionDenied && e.raw_os_error() != Some(1314) {
+                return Err(e);
+            }
             fs::copy(&resolved, &destination)?;
         }
         stats.files += 1;
@@ -917,6 +973,13 @@ fn _keep_os_string(_: OsString) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Keep ordinary tests out of the user's system Recycle Bin.
+    fn remove_version(paths: &Paths, name: &str) -> Result<(), String> {
+        super::remove_version(paths, name, |path| {
+            fs::rename(path, paths.dsh_home.join("test-recycled")).map_err(|e| e.to_string())
+        })
+    }
 
     fn paths(root: &Path) -> Paths {
         let dsh = root.join("home");
@@ -1106,6 +1169,121 @@ mod tests {
     }
 
     #[test]
+    fn nested_entry_protects_parent_and_dangling_entry_blocks_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = setup(dir.path());
+        adopt_current(&p, "work", || Ok(())).unwrap();
+        let nested = p.version("work").join("data");
+        fs::create_dir(&nested).unwrap();
+        link::remove_dir_link(&p.profile).unwrap();
+        link::create_dir_link(&nested, &p.profile).unwrap();
+        assert!(remove_version(&p, "work").is_err());
+        assert!(rename_version(&p, "work", "other").is_err());
+        assert!(nested.is_dir());
+        link::remove_dir_link(&p.profile).unwrap();
+        link::create_dir_link(&p.version("future"), &p.profile).unwrap();
+        assert!(create_version(&p, "future", &p.version("work"), || Ok(())).is_err());
+        assert!(rename_version(&p, "work", "future").is_err());
+        assert!(!p.version("future").exists());
+        assert!(matches!(
+            current_profile(&p).unwrap(),
+            CurrentProfile::DanglingLink(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(p.version("work").join("marker.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn failed_recycling_preserves_the_entire_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = setup(dir.path());
+        create_version(&p, "work", &p.profile, || Ok(())).unwrap();
+        let err = super::remove_version(&p, "work", |_| Err("无法回收".into())).unwrap_err();
+        assert_eq!(err, "无法回收");
+        assert_eq!(
+            fs::read_to_string(p.version("work").join("marker.txt")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            fs::read_to_string(p.profile.join("marker.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn store_under_profile_is_rejected_before_creating_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = paths(dir.path());
+        let store = p.profile.join("dvm");
+        p.versions = store.join("versions");
+        p.lock_file = store.join("lock");
+        assert!(p.ensure_store().is_err());
+        assert!(!p.profile.exists());
+        fs::create_dir_all(&p.profile).unwrap();
+        let alias = dir.path().join("alias");
+        link::create_dir_link(&p.profile, &alias).unwrap();
+        p.versions = alias.join("dvm/versions");
+        p.lock_file = alias.join("dvm/lock");
+        assert!(p.ensure_store().is_err());
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn failed_adopt_install_restores_original_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = setup(dir.path());
+        let result = adopt_current(&p, "default", || {
+            assert!(matches!(
+                link::inspect(&p.profile).unwrap(),
+                LinkState::RealDir
+            ));
+            let incoming = fs::read_dir(p.profile_parent())
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".dvm-incoming")
+                })
+                .unwrap();
+            link::remove_dir_link(&incoming.path()).unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("原目录已恢复"));
+        assert!(!p.version("default").exists());
+        assert_eq!(fs::read_dir(p.profile_parent()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(p.profile.join("marker.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn cross_device_copy_cancelled_before_install_cleans_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = setup(dir.path());
+        p.ensure_store().unwrap();
+        let version = p.version("default");
+        let result = cross_device_adopt(&p, "default", &version, &mut || {
+            assert_eq!(
+                fs::read_to_string(version.join("marker.txt")).unwrap(),
+                "original"
+            );
+            Err("已取消".into())
+        });
+        assert!(result.is_err());
+        assert!(!version.exists());
+        assert_eq!(fs::read_dir(p.profile_parent()).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(p.profile.join("marker.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
     fn occupied_non_real_version_targets_are_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let p = setup(dir.path());
@@ -1123,7 +1301,7 @@ mod tests {
         adopt_current(&p, "default", || Ok(())).unwrap();
         create_version(&p, "work", &p.profile, || Ok(())).unwrap();
         assert!(rename_version(&p, "work", "occupied").is_err());
-        assert!(version_exists(&p, "work"));
+        assert!(version_exists(&p, "work").unwrap());
         assert_eq!(fs::read_to_string(p.version("occupied")).unwrap(), "keep");
 
         let outside = dir.path().join("outside");
@@ -1179,7 +1357,7 @@ mod tests {
         let empty = dir.path().join("empty");
         fs::create_dir(&empty).unwrap();
         create_version(&p, "empty", &empty, || Ok(())).unwrap();
-        assert!(version_exists(&p, "empty"));
+        assert!(version_exists(&p, "empty").unwrap());
         assert!(rename_version(&p, "missing", "missing").is_err());
     }
 

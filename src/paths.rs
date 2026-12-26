@@ -61,6 +61,15 @@ impl Paths {
     }
 
     pub fn ensure_store(&self) -> io::Result<()> {
+        // Check before create_dir_all: a bad override must not create a
+        // missing profile or place the store inside the profile being moved.
+        let store = self.lock_file.parent().expect("lock has a parent");
+        if is_path_within(store, &self.profile) || is_path_within(&self.versions, &self.profile) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "版本库不能位于 desktop profile 内，请检查 DVM_HOME",
+            ));
+        }
         fs::create_dir_all(&self.versions)?;
         fs::create_dir_all(self.profile_parent())
     }
@@ -71,8 +80,22 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn canonical_or_absolute(path: &Path) -> PathBuf {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+    // Resolve existing parent aliases even if the final name is not created yet.
+    for prefix in path.ancestors() {
+        match fs::canonicalize(prefix) {
+            Ok(mut base) => {
+                if let Ok(suffix) = path.strip_prefix(prefix)
+                    && !suffix.as_os_str().is_empty()
+                {
+                    base.push(suffix);
+                }
+                return base;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => break,
+        }
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub fn is_path_within(path: &Path, ancestor: &Path) -> bool {
