@@ -157,8 +157,12 @@ impl SessionState {
                         .get_or_insert_with(|| "job/registered 缺少 jobId 字段".into());
                     return;
                 };
-                self.jobs
-                    .insert(id.to_string(), JobMark { registered_at: at });
+                if let Some(previous) = self
+                    .jobs
+                    .insert(id.to_string(), JobMark { registered_at: at })
+                {
+                    self.note_displaced(previous.registered_at);
+                }
             }
             "job/settled" => {
                 let Some(id) = data.get("jobId").and_then(Value::as_str) else {
@@ -266,7 +270,8 @@ impl SessionState {
     fn live_work(&self, path: &Path, cutoff_ms: i64, pending_bytes: usize) -> SessionWork {
         let mut problem = self.problem.clone();
         if self.displaced_at.is_some_and(|at| at >= cutoff_ms) {
-            problem.get_or_insert_with(|| "未闭合的回合、步骤或工具调用被新事件覆盖".into());
+            problem
+                .get_or_insert_with(|| "未闭合的回合、步骤、工具调用或后台作业被新事件覆盖".into());
         }
         if self.calls.values().any(|call| {
             call.started_at >= cutoff_ms
@@ -759,6 +764,22 @@ impl LogMonitor {
                     warnings.push(format!("读取期间日志长度发生变化: {}", path.display()));
                     continue;
                 }
+                // A truncated log may still contain its header or empty
+                // frames. Do not discard outstanding work on that basis.
+                if fresh.state.last_type.is_none() {
+                    let prior = cache.state.live_work(
+                        path,
+                        cutoff_ms,
+                        cache.pending.len() + cache.line_buf.len(),
+                    );
+                    if prior.has_live_work() || prior.uncertain {
+                        warnings.push(format!(
+                            "活动或未判明的日志缺少事件，等待恢复: {}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                }
                 *cache = fresh;
             } else if len != cache.offset
                 && let Err(e) = cache.read_new(path, len)
@@ -1224,6 +1245,21 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_job_registration_cannot_hide_current_work() {
+        let mut s = SessionState::default();
+        for at in [100, 101] {
+            s.apply(&ev("job/registered", at, json!({"jobId":"j"})));
+        }
+        s.apply(&ev("job/settled", 102, json!({"jobId":"j"})));
+        let snap = ScanSnapshot {
+            work: vec![s.live_work(Path::new("x"), 100, 0)],
+            warnings: vec![],
+        };
+        assert!(!snap.is_safe_point() && !snap.is_complete());
+        assert!(!s.live_work(Path::new("x"), 101, 0).uncertain);
+    }
+
+    #[test]
     fn displaced_turn_is_uncertain_only_in_its_own_process() {
         let mut s = SessionState::default();
         s.apply(&ev("turn/start", 100, json!({"turn":1})));
@@ -1253,6 +1289,46 @@ mod tests {
         let end = ev("turn/end", 101, json!({"turn":1}));
         fs::write(&file, format!("{start}\n{end}\n")).unwrap();
         assert!(m.scan(dir.path(), 0).is_complete());
+    }
+
+    #[test]
+    fn header_or_whitespace_cannot_erase_busy_log() {
+        for compressed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(if compressed {
+                "session.v4.jsonl.zstd"
+            } else {
+                "session.v4.jsonl"
+            });
+            let write = |text: &str| {
+                let bytes = if compressed {
+                    zstd::bulk::compress(text.as_bytes(), 1).unwrap()
+                } else {
+                    text.as_bytes().to_vec()
+                };
+                fs::write(&path, bytes).unwrap();
+            };
+            let header = format!("{}\n", json!({"type":"session","id":"s","version":4}));
+            let busy = format!(
+                "{header}{}\n",
+                ev("job/registered", 100, json!({"jobId":"j"}))
+            );
+            let mut m = LogMonitor::new();
+            write(&busy);
+            assert!(!m.scan(dir.path(), 0).is_safe_point());
+            for empty in [&header[..], "  \r\n"] {
+                write(empty);
+                for snap in [m.scan(dir.path(), 0), m.rescan_frozen(dir.path(), 0)] {
+                    assert!(!snap.is_safe_point() && !snap.is_complete());
+                    assert!(!snap.warnings.is_empty());
+                }
+            }
+            write(&format!(
+                "{busy}{}\n",
+                ev("job/settled", 101, json!({"jobId":"j"}))
+            ));
+            assert!(m.rescan_frozen(dir.path(), 0).is_complete());
+        }
     }
 
     #[test]

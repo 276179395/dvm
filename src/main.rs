@@ -3,6 +3,7 @@ mod link;
 mod log;
 mod paths;
 mod process;
+mod recycle;
 mod store;
 mod util;
 
@@ -68,7 +69,7 @@ impl StopArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 把当前真实的 desktop profile 收进版本库（默认名字 default），并在原位置留下目录链接
+    /// 接管真实 desktop 目录（默认名 default），先准备临时链接。DVM_HOME 不能在 profile 内
     Init {
         /// 保存当前 profile 的版本名
         #[arg(default_value = "default")]
@@ -92,7 +93,7 @@ enum Commands {
         stop: StopArgs,
     },
 
-    /// 从当前 profile 或指定来源复制出一个独立的新版本（保留 node_modules 内的目录链接）
+    /// 复制新版本，保留 node_modules 内的目录链接。拒绝补齐悬空的 desktop 入口
     #[command(visible_alias = "clone")]
     Create {
         name: String,
@@ -111,18 +112,21 @@ enum Commands {
     #[command(visible_alias = "cur")]
     Current,
 
-    /// 显示路径、Desktop 进程和 agent 工作状态（只读，不结束任何进程）
+    /// 只读显示路径和进程。仅检测到单个 Desktop 进程树时判定工作状态
     #[command(visible_alias = "st")]
     Status,
 
-    /// 重命名一个未激活的版本
+    /// 重命名非活动版本，拒绝影响 desktop 入口或补齐悬空链接
     Rename { old: String, new: String },
 
-    /// 删除一个未激活的版本（需要 --yes 或在终端确认）
+    /// 将非活动版本移入 Windows 回收站。无法回收时不改用永久删除
+    ///
+    /// 需要终端确认或 --yes。开始回收前可按 Ctrl+C 取消，开始后等待系统返回。
+    /// 还原前请确认原位置没有同名版本。
     #[command(visible_alias = "rm")]
     Remove {
         name: String,
-        /// 不询问确认，直接删除版本目录
+        /// 跳过确认，仍只移入回收站
         #[arg(long, short)]
         yes: bool,
     },
@@ -157,7 +161,7 @@ fn run(cli: Cli) -> Result<(), String> {
 fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     validate_name(name)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    if version_exists(paths, name) {
+    if version_exists(paths, name)? {
         return Err(format!(
             "版本 '{name}' 已存在；如需使用它请运行 dvm use {name}"
         ));
@@ -212,8 +216,8 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
 
 fn preflight_use(paths: &Paths, name: &str) -> Result<bool, String> {
     validate_name(name)?;
-    if !version_exists(paths, name) {
-        let available = list_versions(paths).unwrap_or_default();
+    if !version_exists(paths, name)? {
+        let available = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
         return Err(if available.is_empty() {
             "版本库为空；请先运行 dvm init [名字] 接管当前 desktop profile".into()
         } else {
@@ -276,7 +280,7 @@ fn cmd_create(
 ) -> Result<(), String> {
     validate_name(name)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    if version_exists(paths, name) {
+    if version_exists(paths, name)? {
         return Err(format!("版本 '{name}' 已存在"));
     }
     if version_occupied(paths, name)? {
@@ -284,9 +288,10 @@ fn cmd_create(
             "版本 '{name}' 的目标路径已被占用（存在非受管条目）；请先清理该路径或换一个名字"
         ));
     }
+    store::ensure_inactive(paths, name)?;
     let source: PathBuf = match from {
         Some(raw) => {
-            if validate_name(raw).is_ok() && version_exists(paths, raw) {
+            if validate_name(raw).is_ok() && version_exists(paths, raw)? {
                 paths.version(raw)
             } else {
                 let p = PathBuf::from(raw);
@@ -369,7 +374,7 @@ fn cmd_current(paths: &Paths) -> Result<(), String> {
 fn cmd_status(paths: &Paths) -> Result<(), String> {
     print_paths(paths);
     let current = current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))?;
-    let versions = list_versions(paths).unwrap_or_default();
+    let versions = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
     println!("当前版本：{}", current.describe());
     println!("版本库版本数：{}", versions.len());
     if matches!(current, CurrentProfile::Managed(_))
@@ -395,7 +400,10 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         snap.family.len()
     );
     if snap.roots.len() > 1 {
-        println!("注意：检测到多个独立的 Desktop 进程树，停止操作将被拒绝。");
+        println!(
+            "注意：检测到多个独立的 Desktop 进程树，停止操作将被拒绝。无法确定各实例对应的日志，跳过工作状态判定。"
+        );
+        return Ok(());
     }
     if finder.is_inside_dsh(&snap) {
         println!(
@@ -487,21 +495,16 @@ fn cmd_rename(paths: &Paths, old: &str, new: &str) -> Result<(), String> {
 
 fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
     validate_name(name)?;
-    if !version_exists(paths, name) {
+    if !version_exists(paths, name)? {
         return Err(format!("版本 '{name}' 不存在"));
     }
-    if current_profile(paths)
-        .map_err(|e| e.to_string())?
-        .is_active(name)
-    {
-        return Err(format!("版本 '{name}' 正在使用中；请先切换到其他版本"));
-    }
+    store::ensure_inactive(paths, name)?;
     if !yes {
         if !io::stdin().is_terminal() {
             return Err("删除版本需要确认；非交互模式请添加 --yes".into());
         }
-        eprint!("确定要永久删除版本 '{name}' 吗？此操作不可撤销 [y/N]: ");
-        io::stderr().flush().ok();
+        eprint!("确定要将版本 '{name}' 移入 Windows 回收站吗？[y/N]: ");
+        io::stderr().flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         io::stdin()
             .read_line(&mut line)
@@ -512,8 +515,9 @@ fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
         }
     }
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    remove_version(paths, name)?;
-    println!("已删除版本 '{name}'。");
+    let interrupt = InterruptGuard::arm()?;
+    remove_version(paths, name, |path| recycle::recycle(path, &interrupt))?;
+    println!("已将版本 '{name}' 移入 Windows 回收站。可在回收站中还原到原位置。");
     Ok(())
 }
 

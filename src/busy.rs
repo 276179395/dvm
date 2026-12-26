@@ -15,8 +15,10 @@ pub enum BusyChoice {
     /// 立即结束 Desktop 进程树。
     Kill,
     /// 等到没有在途工具调用、后台作业和排队消息，且日志状态确定。
+    /// 作业重复注册或已知活动日志仅剩会话头或空白时不放行。
     Safe,
     /// 在 safe 的基础上，继续等所有回合和步骤结束。
+    /// 等待时若原进程脱离进程树但仍存活，会中止并报告 PID。
     Wait,
 }
 
@@ -238,11 +240,15 @@ fn stop_with_finder(
     let mut announced_wait = false;
 
     let mut retries = 0;
+    let mut current = initial_proc.clone();
     loop {
         check_wait(deadline)?;
-        let current = finder.scan()?;
+        let next = finder.scan()?;
         check_wait(deadline)?;
-        current.validate_for_stop(&initial_proc)?;
+        next.validate_for_stop(&initial_proc)?;
+        current.check_departures(&next)?;
+        current = next;
+        check_wait(deadline)?;
         if !current.is_running() {
             return Ok(StopReport {
                 was_running: true,
@@ -291,6 +297,9 @@ fn stop_with_finder(
                 .validate_for_stop(&initial_proc)
                 .map_err(|e| tree.abort(&e))?;
             if !tree.covers(&after) {
+                current
+                    .check_departures(&after)
+                    .map_err(|e| tree.abort(&e))?;
                 // A missing frozen member could still be alive outside the
                 // detected tree. Do not silently retry with a smaller family.
                 if current.family.iter().any(|p| {
@@ -303,6 +312,7 @@ fn stop_with_finder(
                     return Err(tree.abort("挂起后 Desktop 进程树发生变化，已取消操作，profile 未改动。请检查进程后重试。"));
                 }
                 tree.resume()?;
+                current = after;
                 continue;
             }
             let after_logs = monitor.rescan_frozen(&paths.sessions, after.cutoff_ms());

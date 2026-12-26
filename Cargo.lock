@@ -171,6 +171,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tempfile",
+ "windows",
  "zstd",
  "zstd-safe",
 ]
