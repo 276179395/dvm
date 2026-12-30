@@ -11,9 +11,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "linux"))]
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
 use crate::util::display_path;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as os;
 #[cfg(windows)]
 pub(crate) use os::process_creation_time;
 
@@ -23,6 +28,10 @@ pub(crate) use os::process_creation_time;
 pub struct Restart {
     exe: PathBuf,
     _image: std::fs::File,
+    #[cfg(target_os = "linux")]
+    identity: (u64, u64, u64, i64, i64),
+    #[cfg(target_os = "linux")]
+    launcher: PathBuf,
 }
 
 impl Restart {
@@ -31,7 +40,24 @@ impl Restart {
         if std::fs::canonicalize(&self.exe)? != self.exe {
             return Err(io::Error::other("Desktop 启动路径已改变"));
         }
-        Command::new(&self.exe)
+        let mut command = Command::new(&self.exe);
+        #[cfg(target_os = "linux")]
+        {
+            if std::fs::canonicalize(&self.launcher)? != self.exe
+                || linux::image_identity(&std::fs::metadata(&self.exe)?) != self.identity
+            {
+                return Err(io::Error::other("Desktop AppImage 已被替换"));
+            }
+            command.env_remove("APPDIR").env_remove("APPIMAGE");
+            if self
+                .exe
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+            {
+                command.env("DESKTOPINTEGRATION", "1");
+            }
+        }
+        command
             .current_dir(self.exe.parent().expect("absolute executable"))
             .env("DSH_HOME", home)
             .env_remove("ELECTRON_RUN_AS_NODE")
@@ -115,13 +141,17 @@ impl DshSnapshot {
         Ok(())
     }
 
-    /// Convert Windows FILETIME ticks to Unix milliseconds.
     pub fn cutoff_ms(&self) -> i64 {
         self.roots
             .iter()
-            .map(|p| p.creation_time.saturating_sub(116_444_736_000_000_000) / 10_000)
+            .map(|p| {
+                #[cfg(target_os = "linux")]
+                return linux::cutoff_ms(p.creation_time);
+                #[cfg(not(target_os = "linux"))]
+                return (p.creation_time.saturating_sub(116_444_736_000_000_000) / 10_000) as i64;
+            })
             .min()
-            .unwrap_or(0) as i64
+            .unwrap_or(0)
     }
 
     pub fn describe_roots(&self) -> String {
@@ -201,9 +231,27 @@ impl DshFinder {
         Ok(host)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn restart_target(&self, _snapshot: &DshSnapshot) -> Option<Restart> {
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn restart_target(&self, snapshot: &DshSnapshot) -> Option<Restart> {
+        let Mode::Install(Some(path)) = &self.mode else {
+            return None;
+        };
+        linux::pin_restart(path, snapshot)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn check_home(&self, snapshot: &DshSnapshot, expected: &Path) -> Result<(), String> {
+        if matches!(self.mode, Mode::Install(_))
+            && let [root] = snapshot.roots.as_slice()
+        {
+            linux::check_home(linux::home_process(root, snapshot).pid, expected)?;
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -236,12 +284,18 @@ impl DshFinder {
         match &self.mode {
             Mode::Marker(_) => "DVM_DSH_CMDLINE_MARKER (test/dev mode)".into(),
             Mode::Install(Some(p)) => display_path(p),
+            #[cfg(target_os = "linux")]
+            Mode::Install(None) => {
+                "未找到 AppImage 启动路径，请检查 Gear Lever 或 DVM_DSH_EXE".into()
+            }
+            #[cfg(not(target_os = "linux"))]
             Mode::Install(None) => {
                 "host-process command-line detection (set DVM_DSH_EXE to be explicit)".into()
             }
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn procs() -> Result<Vec<ProcInfo>, String> {
         // A fresh enumeration avoids carrying cached metadata across PID reuse.
         let kind = ProcessRefreshKind::nothing()
@@ -278,8 +332,13 @@ impl DshFinder {
     }
 
     pub fn scan(&self) -> Result<DshSnapshot, String> {
+        #[cfg(not(target_os = "linux"))]
         let before = os::now_filetime();
+        #[cfg(target_os = "linux")]
+        let mut all = linux::procs()?;
+        #[cfg(not(target_os = "linux"))]
         let all = Self::procs()?;
+        #[cfg(not(target_os = "linux"))]
         let by_pid: HashMap<u32, &ProcInfo> = all.iter().map(|p| (p.pid, p)).collect();
         let mut root_ids: HashSet<u32> = HashSet::new();
 
@@ -291,6 +350,13 @@ impl DshFinder {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            Mode::Install(install_exe) => {
+                let (identified, mount_helpers) = linux::roots(&all, install_exe.as_deref())?;
+                root_ids = identified;
+                all.retain(|p| !mount_helpers.contains(&p.pid));
+            }
+            #[cfg(not(target_os = "linux"))]
             Mode::Install(install_exe) => {
                 let install = install_exe
                     .as_ref()
@@ -374,10 +440,16 @@ impl DshFinder {
             .collect();
         // Reject a PID reused between enumeration and opening its handle.
         for proc in &mut family {
-            proc.creation_time = os::process_creation_time(proc.pid)
+            let time = os::process_creation_time(proc.pid)
                 .map_err(|e| format!("无法确认进程 {} 的身份: {e}", proc.pid))?
-                .filter(|&time| time != 0 && time <= before)
+                .filter(|&time| {
+                    #[cfg(target_os = "linux")]
+                    return time == proc.creation_time;
+                    #[cfg(not(target_os = "linux"))]
+                    return time != 0 && time <= before;
+                })
                 .ok_or_else(|| format!("枚举期间进程 {} 已退出或更换，请重试", proc.pid))?;
+            proc.creation_time = time;
         }
         snapshot_from_family(family, &root_ids)
     }
@@ -486,6 +558,23 @@ impl FrozenTree {
             .eq(snap.family.iter().map(ProcInfo::identity))
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn verify_frozen(&self) -> Result<(), String> {
+        for &proc in &self.procs {
+            match linux::is_frozen(proc) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "Desktop 进程 {} 未完全挂起，profile 未改动，请重试。",
+                        proc.pid
+                    ));
+                }
+                Err(e) => return Err(format!("无法核实 Desktop 进程 {} 已挂起：{e}", proc.pid)),
+            }
+        }
+        Ok(())
+    }
+
     pub fn abort(&mut self, reason: &str) -> String {
         match self.resume() {
             Ok(()) => reason.to_owned(),
@@ -554,7 +643,11 @@ fn default_install_exe() -> Option<PathBuf> {
             "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
         ))
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::default_install_exe()
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     {
         None
     }
@@ -777,7 +870,7 @@ mod os {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 mod os {
     use super::*;
     pub fn suspend(pid: u32) -> io::Result<()> {
@@ -1034,6 +1127,7 @@ mod tests {
             roots: vec![p.clone()],
             family: vec![p.clone()],
         };
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(snap.cutoff_ms(), 1234);
         let tree = FrozenTree {
             procs: vec![p.identity()],

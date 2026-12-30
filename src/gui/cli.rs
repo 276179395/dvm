@@ -1,10 +1,12 @@
 use std::io::{BufRead, BufReader, Read};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use serde::Deserialize;
+#[cfg(windows)]
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Deserialize)]
@@ -45,7 +47,7 @@ pub fn launch(request: Option<Request>) -> std::io::Result<Receiver<Update>> {
             }
             let inventory = capture(&["list", "--json"]).and_then(|output| {
                 serde_json::from_str(&output)
-                    .map_err(|e| format!("无法读取版本列表，请使用同一版本的 dvm.exe：{e}"))
+                    .map_err(|e| format!("无法读取版本列表，请使用同一版本的 dvm：{e}"))
             });
             let _ = sender.send(Update::Inventory(inventory));
             let status = capture(&["status"]).unwrap_or_else(|error| error);
@@ -56,15 +58,20 @@ pub fn launch(request: Option<Request>) -> std::io::Result<Receiver<Update>> {
 
 fn command() -> Result<Command, String> {
     let path = std::env::current_exe()
-        .map_err(|e| format!("无法定位 dvmUI.exe：{e}"))?
-        .with_file_name("dvm.exe");
-    let mut command = Command::new(path);
-    command.creation_flags(CREATE_NO_WINDOW.0);
+        .map_err(|e| format!("无法定位 dvmUI：{e}"))?
+        .with_file_name(format!("dvm{}", std::env::consts::EXE_SUFFIX));
+    let command = Command::new(path);
+    #[cfg(windows)]
+    let command = {
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW.0);
+        command
+    };
     Ok(command)
 }
 
 fn launch_error(e: std::io::Error) -> String {
-    format!("无法启动 dvm.exe。请将同一版本的 dvmUI.exe 和 dvm.exe 放在同一目录：{e}")
+    format!("无法启动 dvm。请将同一版本的 dvmUI 和 dvm 放在同一目录：{e}")
 }
 
 fn capture(args: &[&str]) -> Result<String, String> {

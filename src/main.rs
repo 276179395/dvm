@@ -27,6 +27,9 @@ mod plugin;
 mod process;
 #[cfg(windows)]
 mod recycle;
+#[cfg(target_os = "linux")]
+#[path = "recycle_linux.rs"]
+mod recycle;
 mod store;
 mod util;
 
@@ -50,13 +53,20 @@ use crate::store::{
 };
 use crate::util::{display_path, validate_name};
 
+#[cfg(windows)]
+const PLATFORM_HELP: &str = "运行中使用 use 的 safe/wait 需要当前版本已加载 dvm-bridge。图形界面 dvmUI.exe 与同目录的 dvm.exe 配合使用。";
+#[cfg(target_os = "linux")]
+const PLATFORM_HELP: &str = "支持官方 Linux AppImage。默认查找 DeepSeek Harness 启动链接或 Gear Lever 的默认 AppImage 路径，可用 DVM_DSH_EXE 指定绝对路径。图形界面 dvmUI 与同目录的 dvm 配合使用。";
+#[cfg(not(any(windows, target_os = "linux")))]
+const PLATFORM_HELP: &str = "safe/wait 使用磁盘日志判定。";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "dvm",
     bin_name = "dvm",
     version,
     about = "DeepSeek Harness Desktop profile 版本切换器",
-    long_about = "为 DeepSeek Harness Desktop 切换多套插件和模型偏好。各 profile 共享 DSH 全局 API 凭据。\n首次使用请先退出 Desktop，运行 dvm init 接管现有配置。用 new 创建空白配置，create 复制配置，use 切换。\n切换时可能会关闭 Desktop。运行中使用 use 的 safe/wait 需要当前版本已加载 dvm-bridge。\n图形界面 dvmUI.exe 与同目录的 dvm.exe 配合使用。"
+    long_about = format!("为 DeepSeek Harness Desktop 切换多套插件和模型偏好。各 profile 共享 DSH 全局 API 凭据。\n首次使用请先退出 Desktop，运行 dvm init 接管现有配置。用 new 创建空白配置，create 复制配置，use 切换。\n切换时可能会关闭 Desktop。{PLATFORM_HELP}")
 )]
 struct Cli {
     #[arg(long, hide = true)]
@@ -75,7 +85,7 @@ struct StopArgs {
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
 
-    /// safe/wait 的日志轮询间隔（毫秒），插件就绪时可提前复查
+    /// safe/wait 的日志轮询间隔（毫秒）
     #[arg(long, value_name = "MS", default_value_t = 50, value_parser = clap::value_parser!(u64).range(20..=5000))]
     poll_ms: u64,
 }
@@ -93,7 +103,13 @@ impl StopArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 接管真实 desktop 目录（默认名 default），为兼容的 profile 安装 dvm-bridge。DVM_HOME 不能在 profile 内
+    /// 接管真实 desktop 目录（默认名 default）。DVM_HOME 不能在 profile 内
+    #[cfg_attr(
+        windows,
+        command(
+            long_about = "接管真实 desktop 目录（默认名 default），为兼容的 profile 安装 dvm-bridge。DVM_HOME 不能在 profile 内。"
+        )
+    )]
     Init {
         /// 保存当前 profile 的版本名
         #[arg(default_value = "default")]
@@ -109,12 +125,19 @@ enum Commands {
         stop: StopArgs,
     },
 
-    /// 切换版本。safe/wait 要求 dvm-bridge。成功后尝试重开本次结束的 Desktop
-    ///
-    /// 运行中的 Desktop 需由当前版本加载插件才能使用 safe/wait。握手最多 5 秒。
-    /// 退出 Desktop 后可用 dvm plugin install <当前版本> 安装。
-    /// kill 和未指定策略时的日志空闲自动停止不请求插件。
-    /// 未运行或无法核实启动路径时不重启。
+    /// 切换版本，成功后尝试重开本次结束的 Desktop
+    #[cfg_attr(
+        windows,
+        command(
+            long_about = "切换版本。运行中的 Desktop 需由当前版本加载 dvm-bridge 才能使用 safe/wait。握手最多 5 秒。\n退出 Desktop 后可用 dvm plugin install <当前版本> 安装。\nkill 和未指定策略时的日志空闲自动停止无需插件。\n未运行或无法核实启动路径时不重启。"
+        )
+    )]
+    #[cfg_attr(
+        not(windows),
+        command(
+            long_about = "切换版本。运行中使用 safe/wait 时根据磁盘日志判断，超时或日志状态不明时可取消。\n未运行或无法核实启动路径时请手动打开。"
+        )
+    )]
     #[command(visible_alias = "switch")]
     Use {
         name: String,
@@ -136,7 +159,7 @@ enum Commands {
     ///
     /// 按目录复制，写在文件中的密钥也会复制。全局 API 凭据仍由 DSH 共享。
     /// 从正在使用的 profile 复制时会先关闭 Desktop，完成后请手动打开。
-    /// 保留目录链接并核对副本的 dvm-bridge 安装情况。拒绝补齐悬空的 desktop 入口。
+    /// 保留目录链接。拒绝补齐悬空的 desktop 入口。
     #[command(visible_alias = "clone")]
     Create {
         name: String,
@@ -148,6 +171,7 @@ enum Commands {
     },
 
     /// 管理已接管版本的 dvm-bridge 协作插件（需先退出 Desktop）
+    #[cfg_attr(not(windows), command(hide = true))]
     Plugin {
         #[command(subcommand)]
         action: PluginAction,
@@ -165,7 +189,7 @@ enum Commands {
     #[command(visible_alias = "cur")]
     Current,
 
-    /// 只读显示路径、插件安装情况和进程。仅检测到单个 Desktop 进程树时判定工作状态
+    /// 只读显示路径和进程。仅检测到单个 Desktop 进程树时判定工作状态
     #[command(visible_alias = "st")]
     Status,
 
@@ -180,14 +204,26 @@ enum Commands {
         )
     )]
     #[cfg_attr(
-        unix,
+        target_os = "linux",
+        command(
+            about = "通过 gio trash 将非活动版本移入回收站。需要终端确认或 --yes，回收失败时报错"
+        )
+    )]
+    #[cfg_attr(
+        all(unix, not(target_os = "linux")),
         command(about = "永久删除一个未激活的版本（需要 --yes 或在终端确认）")
     )]
     #[command(visible_alias = "rm")]
     Remove {
         name: String,
-        #[cfg_attr(windows, arg(help = "跳过确认，仍只移入回收站"))]
-        #[cfg_attr(unix, arg(help = "不询问确认，直接删除版本目录"))]
+        #[cfg_attr(
+            any(windows, target_os = "linux"),
+            arg(help = "跳过确认，仍只移入回收站")
+        )]
+        #[cfg_attr(
+            all(unix, not(target_os = "linux")),
+            arg(help = "不询问确认，直接删除版本目录")
+        )]
         #[arg(long, short)]
         yes: bool,
     },
@@ -334,7 +370,7 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
                 format!("版本 '{name}' 已接管，但未完成插件安装：{e}。退出 Desktop 后运行 dvm plugin install {name}")
             })?;
         println!("已安装 dvm-bridge，下次启动 Desktop 时加载。");
-    } else {
+    } else if cfg!(windows) {
         eprintln!(
             "未识别到兼容的 Desktop profile，已跳过插件安装。use 的 safe/wait 需要 dvm-bridge。"
         );
@@ -379,7 +415,7 @@ fn cmd_use(paths: &Paths, name: &str, stop: &StopArgs, no_restart: bool) -> Resu
         return Ok(());
     }
     let opts = StopOptions {
-        switching: cfg!(windows),
+        switching: cfg!(any(windows, target_os = "linux")),
         ..stop.options()
     };
     let report = ensure_desktop_stopped(paths, &opts)?;
@@ -496,6 +532,7 @@ fn cmd_create(
         "已创建版本 '{name}'：{} 个文件, {} 个目录, {} 个目录链接。",
         stats.files, stats.dirs, stats.dir_links
     );
+    #[cfg(windows)]
     match plugin::installed(&paths.version(name)) {
         Ok(true) => println!("已核对副本中的 dvm-bridge 文件与相对加载路径。"),
         Ok(false) => {
@@ -556,6 +593,7 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
     let versions = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
     println!("当前版本：{}", current.describe());
     println!("版本库版本数：{}", versions.len());
+    #[cfg(windows)]
     if let CurrentProfile::Managed(name) = &current {
         match plugin::installed(&paths.version(name)) {
             Ok(true) => println!("dvm-bridge：已安装（未探测运行时连接）。"),
@@ -593,6 +631,8 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         );
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    finder.check_home(&snap, &paths.dsh_home)?;
     if finder.is_inside_dsh(&snap) {
         println!(
             "注意：当前 dvm 自身就在这个 DSH 进程树内；dvm use/create 会拒绝在这里结束 Desktop。"
@@ -633,7 +673,7 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         }
         if w.operations > 0 {
             parts.push(format!(
-                "{} 项未结束的审批、上下文压缩或子工具调用",
+                "{} 项未结束的审批、上下文压缩、子工具调用或命令",
                 w.operations
             ));
         }
@@ -697,9 +737,9 @@ fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
         if !io::stdin().is_terminal() {
             return Err("删除版本需要确认；非交互模式请添加 --yes".into());
         }
-        #[cfg(windows)]
-        eprint!("确定要将版本 '{name}' 移入 Windows 回收站吗？[y/N]: ");
-        #[cfg(unix)]
+        #[cfg(any(windows, target_os = "linux"))]
+        eprint!("确定要将版本 '{name}' 移入回收站吗？[y/N]: ");
+        #[cfg(all(unix, not(target_os = "linux")))]
         eprint!("确定要永久删除版本 '{name}' 吗？此操作不可撤销 [y/N]: ");
         io::stderr().flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
@@ -713,12 +753,12 @@ fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
     }
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
     let interrupt = InterruptGuard::arm()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         remove_version(paths, name, |path| recycle::recycle(path, &interrupt))?;
-        println!("已将版本 '{name}' 移入 Windows 回收站。可在回收站中还原到原位置。");
+        println!("已将版本 '{name}' 移入回收站。可在回收站中还原到原位置。");
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         remove_version(paths, name, |path| {
             interrupt.check()?;

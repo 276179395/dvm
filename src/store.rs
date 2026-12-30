@@ -73,7 +73,7 @@ fn version_name_for_target(paths: &Paths, target: &Path) -> Option<String> {
     // verbatim prefix, so compare normalized paths component by component.
     let target = normalize_lexical(&canonical_or_absolute(target));
     let versions = normalize_lexical(&canonical_or_absolute(&paths.versions));
-    let rel = strip_prefix_ci(&target, &versions)?;
+    let rel = relative_to(&target, &versions)?;
     let mut parts = rel.components();
     let Component::Normal(first) = parts.next()? else {
         return None;
@@ -98,7 +98,7 @@ pub fn ensure_inactive(paths: &Paths, name: &str) -> Result<(), String> {
         let version = paths.version(name);
         // An internal junction can resolve outside the version while the
         // desktop entry still depends on the path through that version.
-        if strip_prefix_ci(&normalize_lexical(&target), &normalize_lexical(&version)).is_some()
+        if relative_to(&normalize_lexical(&target), &normalize_lexical(&version)).is_some()
             || is_path_within(&target, &version)
         {
             return Err(format!(
@@ -143,11 +143,33 @@ pub fn version_exists(paths: &Paths, name: &str) -> Result<bool, String> {
 /// version name slot. Unlike `version_exists`, this also rejects stale links
 /// and files so a rename/copy can never replace them.
 pub fn version_occupied(paths: &Paths, name: &str) -> Result<bool, String> {
+    let describe_error = |e| format!("无法检查版本 '{name}': {e}");
     match fs::symlink_metadata(paths.version(name)) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("无法检查版本 '{name}': {e}")),
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(describe_error(e)),
     }
+
+    // On Linux the filesystem permits case-only duplicates, but the active
+    // version name is compared without ASCII case.
+    #[cfg(target_os = "linux")]
+    {
+        let entries = match fs::read_dir(&paths.versions) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(describe_error(e)),
+        };
+        for entry in entries {
+            if entry
+                .map_err(describe_error)?
+                .file_name()
+                .eq_ignore_ascii_case(name)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -202,11 +224,18 @@ pub(crate) fn remove_owned_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
 fn component_key(component: Component<'_>) -> String {
     component.as_os_str().to_string_lossy().to_lowercase()
 }
 
-fn strip_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
+#[cfg(not(windows))]
+fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
+    path.strip_prefix(base).ok().map(Path::to_path_buf)
+}
+
+#[cfg(windows)]
+fn relative_to(path: &Path, base: &Path) -> Option<PathBuf> {
     let path_parts: Vec<_> = path.components().collect();
     let base_parts: Vec<_> = base.components().collect();
     if path_parts.len() < base_parts.len() {
@@ -751,7 +780,7 @@ fn rebase_moved_links(old: &Path, new: &Path) -> Result<(), String> {
         .map(|pair| (pair, true))
         .chain(file_links.into_iter().map(|pair| (pair, false)))
         .filter_map(|((rel, target), dir)| {
-            let inside = strip_prefix_ci(&normalize_lexical(&target), &old)?;
+            let inside = relative_to(&normalize_lexical(&target), &old)?;
             Some((new.join(rel), new.join(inside), dir))
         })
         .collect();
@@ -812,7 +841,9 @@ fn replace_links(parent: &Path, replacements: &[(PathBuf, PathBuf, bool)]) -> Re
 fn normalize_lexical(path: &Path) -> PathBuf {
     // junction::get_target (and canonicalize on Windows) may use a verbatim
     // `\\?\` prefix. Strip it so containment checks compare the same spelling.
+    #[cfg(windows)]
     let cleaned = display_path(path);
+    #[cfg(windows)]
     let path = Path::new(&cleaned);
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -842,15 +873,15 @@ fn copy_tree_as(src: &Path, dst: &Path, final_dst: &Path) -> io::Result<CopyStat
     let src_canonical = fs::canonicalize(src).ok().map(|p| normalize_lexical(&p));
     let dst_abs = normalize_lexical(&std::path::absolute(final_dst)?);
     let inside_src = |resolved: &Path| {
-        strip_prefix_ci(resolved, &src_abs)
+        relative_to(resolved, &src_abs)
             .or_else(|| {
                 src_canonical
                     .as_ref()
-                    .and_then(|root| strip_prefix_ci(resolved, root))
+                    .and_then(|root| relative_to(resolved, root))
             })
             .or_else(|| {
                 let physical = normalize_lexical(&fs::canonicalize(resolved).ok()?);
-                strip_prefix_ci(&physical, src_canonical.as_ref()?)
+                relative_to(&physical, src_canonical.as_ref()?)
             })
     };
     let mut dirs = Vec::new();

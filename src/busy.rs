@@ -15,7 +15,7 @@ use crate::process::{DshFinder, DshSnapshot, Restart};
 pub enum BusyChoice {
     /// 立即结束 Desktop 进程树。
     Kill,
-    /// 等到没有在途工具调用、后台作业、排队消息、审批、上下文压缩和 PTC 子工具，且日志状态确定。
+    /// 等到没有在途工具调用、后台作业、排队消息、审批、上下文压缩、PTC 子工具和命令，且日志状态确定。
     /// 作业重复注册或已知活动日志仅剩会话头或空白时不放行。
     Safe,
     /// 在 safe 的基础上，继续等所有回合和步骤结束。
@@ -55,7 +55,7 @@ pub struct StopReport {
 
 pub fn describe_work(t: WorkTotals) -> String {
     let mut text = format!(
-        "未结束回合 {}, 进行中步骤 {}, 在途工具调用 {}, 运行中后台任务 {}, 待处理队列 {}, 未结束审批/上下文压缩/子工具调用 {}, 无法判定的会话 {}",
+        "未结束回合 {}, 进行中步骤 {}, 在途工具调用 {}, 运行中后台任务 {}, 待处理队列 {}, 未结束协作操作 {}, 无法判定的会话 {}",
         t.open_turns,
         t.open_steps,
         t.in_flight_calls,
@@ -239,6 +239,8 @@ fn stop_with_finder(
     if !initial_proc.is_running() {
         return Ok(StopReport::default());
     }
+    #[cfg(target_os = "linux")]
+    finder.check_home(&initial_proc, &paths.dsh_home)?;
     if finder.is_inside_dsh(&initial_proc) {
         return Err(
             "dvm 自己是当前 DSH Desktop 进程树的后代（例如在 DSH 的终端/工具里运行）。\
@@ -272,7 +274,7 @@ fn stop_with_finder(
     } else {
         "按 Ctrl+C 取消"
     };
-    let cooperative = opts.switching && choice != BusyChoice::Kill;
+    let cooperative = cfg!(windows) && opts.switching && choice != BusyChoice::Kill;
     if cooperative {
         let message = match choice {
             BusyChoice::Safe => "等待 Agent 到达安全点",
@@ -395,6 +397,13 @@ fn stop_with_finder(
                 current = after;
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            {
+                tree.verify_frozen().map_err(|e| tree.abort(&e))?;
+                finder
+                    .check_home(&after, &paths.dsh_home)
+                    .map_err(|e| tree.abort(&e))?;
+            }
             let after_logs = monitor.rescan_frozen(&paths.sessions, after.cutoff_ms());
             let ready_now = if auto_idle {
                 idle_confirmed(&after_logs)
@@ -416,6 +425,11 @@ fn stop_with_finder(
                 };
                 let pid_count = tree.pids().len();
                 check_wait(deadline).map_err(|e| tree.abort(&e))?;
+                #[cfg(target_os = "linux")]
+                {
+                    tree.verify_frozen().map_err(|e| tree.abort(&e))?;
+                    check_wait(deadline).map_err(|e| tree.abort(&e))?;
+                }
                 let failures = tree.kill();
                 if !failures.is_empty() {
                     let detail = failures

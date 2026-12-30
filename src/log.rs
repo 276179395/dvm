@@ -267,10 +267,13 @@ impl SessionState {
             | "compaction/start"
             | "compaction/end"
             | "tool/ptc-dispatch-start"
-            | "tool/ptc-dispatch" => {
+            | "tool/ptc-dispatch"
+            | "command/run"
+            | "command/done" => {
                 let (start, field) = match kind {
                     "approval/asked" | "approval/decided" => ("approval/asked", "id"),
                     "compaction/start" | "compaction/end" => ("compaction/start", "compactionId"),
+                    "command/run" | "command/done" => ("command/run", "commandId"),
                     _ => ("tool/ptc-dispatch-start", "subCallId"),
                 };
                 let Some(id) = data[field].as_str().filter(|id| !id.is_empty()) else {
@@ -333,8 +336,9 @@ impl SessionState {
     fn live_work(&self, path: &Path, cutoff_ms: i64, pending_bytes: usize) -> SessionWork {
         let mut problem = self.problem.clone();
         if self.displaced_at.is_some_and(|at| at >= cutoff_ms) {
-            problem
-                .get_or_insert_with(|| "未闭合的回合、步骤、工具调用或后台作业被新事件覆盖".into());
+            problem.get_or_insert_with(|| {
+                "未闭合的回合、步骤、工具调用、后台作业或协作操作被新事件覆盖".into()
+            });
         }
         if self.calls.values().any(|call| {
             call.started_at >= cutoff_ms
@@ -1228,6 +1232,7 @@ mod tests {
         for (start, end, field) in [
             ("approval/asked", "approval/decided", "id"),
             ("compaction/start", "compaction/end", "compactionId"),
+            ("command/run", "command/done", "commandId"),
             ("tool/ptc-dispatch-start", "tool/ptc-dispatch", "subCallId"),
         ] {
             let mut state = SessionState::default();

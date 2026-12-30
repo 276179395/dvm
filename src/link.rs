@@ -32,7 +32,13 @@ pub fn inspect(path: &Path) -> io::Result<LinkState> {
         #[cfg(windows)]
         let directory = meta.file_type().is_symlink_dir();
         #[cfg(unix)]
-        let directory = fs::metadata(path).map(|meta| meta.is_dir()).unwrap_or(true);
+        let directory = match fs::metadata(path) {
+            Ok(meta) => meta.is_dir(),
+            // Linux symlinks lack a stored type. Treat dangling links as
+            // potential directory links so a missing target remains protected.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        };
         return Ok(if directory {
             LinkState::DirLink(target)
         } else {

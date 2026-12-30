@@ -1,54 +1,56 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod cli;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod view;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::collections::VecDeque;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::process::ChildStdin;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::mpsc::TryRecvError;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use gpui_kit::component::input::InputState;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use gpui_kit::component::{Theme, ThemeMode};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use gpui_kit::prelude::*;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use gpui_kit::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use cli::{Inventory, Request, Update};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Versions,
     Diagnostics,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone)]
 enum Operation {
     Adopt,
     Create(Option<String>),
+    New,
     Switch(String),
     Rename(String),
     Remove(String),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Operation {
     fn label(&self) -> &'static str {
         match self {
             Self::Adopt => "接管 profile",
             Self::Create(_) => "创建副本",
+            Self::New => "创建空白版本",
             Self::Switch(_) => "切换版本",
             Self::Rename(_) => "重命名",
             Self::Remove(_) => "移入回收站",
@@ -56,7 +58,10 @@ impl Operation {
     }
 
     fn uses_name(&self) -> bool {
-        matches!(self, Self::Adopt | Self::Create(_) | Self::Rename(_))
+        matches!(
+            self,
+            Self::Adopt | Self::Create(_) | Self::New | Self::Rename(_)
+        )
     }
 
     fn may_stop_desktop(&self) -> bool {
@@ -64,7 +69,7 @@ impl Operation {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone, Copy, PartialEq)]
 enum Policy {
     Wait,
@@ -72,7 +77,7 @@ enum Policy {
     Kill,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Policy {
     fn cli(self) -> &'static str {
         match self {
@@ -99,7 +104,7 @@ impl Policy {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Form {
     operation: Operation,
     name: Entity<InputState>,
@@ -109,7 +114,7 @@ struct Form {
     error: Option<String>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Dashboard {
     page: Page,
     inventory: Option<Inventory>,
@@ -123,7 +128,7 @@ struct Dashboard {
     message: Option<(String, bool)>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Dashboard {
     fn new(cx: &mut Context<Self>) -> Self {
         let mut dashboard = Self {
@@ -184,6 +189,7 @@ impl Dashboard {
         let (command, names) = match &form.operation {
             Operation::Adopt => ("init", vec![name]),
             Operation::Create(_) => ("create", vec![name]),
+            Operation::New => ("new", vec![name]),
             Operation::Switch(name) => ("use", vec![name.as_str()]),
             Operation::Rename(old) => ("rename", vec![old.as_str(), name]),
             Operation::Remove(name) => ("remove", vec![name.as_str()]),
@@ -215,7 +221,7 @@ impl Dashboard {
         args.extend(names);
         let request = Request {
             args: args.into_iter().map(str::to_owned).collect(),
-            cancellable: !matches!(form.operation, Operation::Rename(_)),
+            cancellable: !matches!(form.operation, Operation::Rename(_) | Operation::New),
         };
         self.form = None;
         self.output.clear();
@@ -310,7 +316,7 @@ impl Dashboard {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -356,8 +362,8 @@ fn main() {
         });
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("dvmUI 仅支持 Windows。");
+    eprintln!("dvmUI 支持 Windows 和 Linux。");
     std::process::ExitCode::FAILURE
 }

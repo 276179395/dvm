@@ -242,6 +242,14 @@ impl Dashboard {
                                 )
                             })
                             .child(
+                                Button::new("new")
+                                    .label("创建空白版本")
+                                    .disabled(!ready)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open(Operation::New, window, cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("create")
                                     .primary()
                                     .label("创建副本")
@@ -373,10 +381,11 @@ impl Dashboard {
     fn render_form(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let context = match &form.operation {
             Operation::Adopt => "将现有 Desktop profile 收入版本库，并建立目录连接。".into(),
+            Operation::New => "创建空目录，首次启动该版本时由 Desktop 初始化。".into(),
             Operation::Create(_) => "将来源复制到版本库。当前启用的版本保持原样。".into(),
             Operation::Switch(name) => format!("切换 Desktop profile 到「{name}」。"),
             Operation::Rename(name) => format!("为「{name}」输入一个新名称。"),
-            Operation::Remove(name) => format!("确认将「{name}」移入 Windows 回收站？"),
+            Operation::Remove(name) => format!("确认将「{name}」移入回收站？"),
         };
         let destructive =
             matches!(form.operation, Operation::Remove(_)) || form.policy == Policy::Kill;

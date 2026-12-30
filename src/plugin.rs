@@ -259,6 +259,7 @@ fn rollback(error: String, undo: Result<(), String>) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 pub fn installed(root: &Path) -> Result<bool, String> {
     Ok(Patch::load(root)?.entry.is_some())
 }

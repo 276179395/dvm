@@ -2,7 +2,7 @@
 
 用 `dvm use work` 切到工作配置，用 `dvm use default` 切回日常配置。每套配置称为一个 **profile**，可以有自己的插件、设置和默认模型。
 
-dvm 是为官方 **DeepSeek Harness Desktop** 开发的第三方工具，提供命令行和图形界面，只管理 Desktop 的 profile，不改动 DSH 程序，也不管理 Web 等其他实例。支持 **Windows 10/11 x64 + NTFS**，无需管理员权限。
+dvm 是为官方 **DeepSeek Harness Desktop** 开发的第三方工具，提供命令行和图形界面，只管理 Desktop 的 profile，不改动 DSH 程序，也不管理 Web 等其他实例。Windows 发布版支持 **Windows 10/11 x64 + NTFS**，无需管理员权限。源码适配范围见 [工程约束和验证方法](AGENTS.md)。
 
 > **dvm 不隔离 API 密钥。** 不同 profile 可以选不同的模型，但仍可能使用同一把密钥。[了解哪些内容会共享](#哪些内容会共享)
 
@@ -20,7 +20,7 @@ dvm 是为官方 **DeepSeek Harness Desktop** 开发的第三方工具，提供�
 dvm status
 ```
 
-第一次运行 `dvm init` 会把现有配置移入版本库，命名为 `default`，并为兼容的 profile 安装协作插件。Desktop 仍从原路径读取配置。**这一步不会额外保留备份，请提前备份重要配置。**
+第一次运行 `dvm init` 会把现有配置移入版本库，命名为 `default`。在 Windows 上也会为兼容的 profile 安装协作插件。Desktop 仍从原路径读取配置。**这一步不会额外保留备份，请提前备份重要配置。**
 
 下面的命令接管原配置，复制一份叫 `work`，然后切到副本。
 
@@ -35,9 +35,9 @@ dvm list
 
 ## 图形界面
 
-将同一版本的 `dvmUI.exe` 和 `dvm.exe` 放在同一目录，从资源管理器双击 `dvmUI.exe`。「版本管理」可以接管现有目录、创建副本、切换、重命名和回收版本。「Desktop 诊断」显示路径、进程和工作状态，也可以查看上一次操作的输出。创建空白版本请用 `dvm new`。
+将同一版本的 `dvmUI` 和 `dvm` 可执行文件放在同一目录，再打开 `dvmUI`。在 Windows 上可从资源管理器双击 `dvmUI.exe`。「版本管理」可以接管现有目录、创建空白版本或副本、切换、重命名和回收版本。「Desktop 诊断」显示路径、进程和工作状态，也可以查看上一次操作的输出。
 
-界面默认选择「等待任务完成」（`wait`），期限为 600 秒。可在表单中调整期限或选择「等待安全点」（`safe`）、「立即结束」（`kill`）。运行中切换使用等待策略时，当前 profile 需要加载协作插件。要中断操作，点击「请求取消」并等命令返回。已经开始的终止或回收可能继续，以命令输出和刷新后的状态为准。
+界面默认选择「等待任务完成」（`wait`），期限为 600 秒。可在表单中调整期限或选择「等待安全点」（`safe`）、「立即结束」（`kill`）。在 Windows 上运行中切换使用等待策略时，当前 profile 需要加载协作插件。要中断操作，点击「请求取消」并等命令返回。已经开始的终止或回收可能继续，以命令输出和刷新后的状态为准。
 
 ## 从空白开始，还是复制现有配置？
 
@@ -77,12 +77,12 @@ dvm list
 dvm use work --on-busy wait --timeout 600
 ```
 
-**运行中切换时，`wait` 和 `safe` 都需要当前正在使用的 profile 已加载 `dvm-bridge`。** 连接失败会取消切换。没有插件时，手动退出 Desktop 就能切换。
+**在 Windows 上运行中切换时，`wait` 和 `safe` 都需要当前正在使用的 profile 已加载 `dvm-bridge`。** 连接失败会取消切换。没有插件时，手动退出 Desktop 就能切换。
 
 | 选项 | 何时关闭 Desktop |
 | --- | --- |
-| `wait` | 等工具、后台作业、排队消息、审批和上下文压缩等处理完，所有回合和步骤也结束。等待期间的新任务也算在内 |
-| `safe` | 等工具、作业、消息、审批和压缩等处理完，允许在回合中途结束。尚未保存的进度可能丢失 |
+| `wait` | 等工具、后台作业、排队消息、审批、上下文压缩和已开始的命令等处理完，所有回合和步骤也结束。等待期间的新任务也算在内 |
+| `safe` | 等工具、作业、消息、审批、压缩和已开始的命令等处理完，允许在回合中途结束。尚未保存的进度可能丢失 |
 | `kill` | 立即强制结束，可能中断工具调用和文件写入 |
 
 不指定 `--on-busy` 时，如果日志显示空闲，dvm 会直接关闭 Desktop。有任务或状态不明时，会提示你选择。直接回车可取消，非交互环境需要明确指定策略。`init`、`adopt` 和 `create` 需要关闭 Desktop 时也支持这三种选项，无需插件。
@@ -116,7 +116,7 @@ dvm plugin install clean
 | `dvm rename work coding` | 把 `work` 改名为 `coding` 并更新内部绝对链接，操作前先切到其他 profile |
 | `dvm remove work` | 把 `work` 移入 Windows 回收站，操作前先切到其他 profile。交互时需要确认，非交互时须加 `--yes` 或 `-y` |
 
-名字用英文字母或数字开头，可包含 `-`、`_` 和 `.`，最长 80 个字符。不能以点结尾，不能用 `CON`、`NUL` 等 Windows 保留名。大小写视为相同。
+名字用英文字母或数字开头，可包含 `-`、`_` 和 `.`，最长 80 个字符。不能以点结尾，不能用 `CON`、`NUL` 等 Windows 保留名。活动标记和新名字冲突检查均忽略 ASCII 大小写。
 
 运行 `dvm --help` 查看全部命令和别名，用 `dvm use --help` 查看切换选项。
 
@@ -201,6 +201,8 @@ Move-Item -LiteralPath $source -Destination $entry -ErrorAction Stop
 </details>
 
 ## 从源码构建
+
+命令帮助以本机的 `dvm --help` 和 `dvm use --help` 为准。其他构建和验证环境见 [AGENTS.md](AGENTS.md)。
 
 在 Windows 上安装 Rust 1.95+、MSVC Build Tools 的 C++ 工具链和 Windows SDK，然后运行以下命令。
 

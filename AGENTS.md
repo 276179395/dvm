@@ -15,7 +15,7 @@
 - `main` 只保留 Windows 发布实现，不引入 Unix 代码路径。
 - `dev` 保留 Windows / Unix 混合开发实现。Windows 通用修复应同步到 `dev`，保留已有平台分支。Unix 专用改动仅提交到 `dev`，不要合入 `main`。
 - 跨平台说明只写在本文件。其他文档不要提及 Unix 分支。开发分支上的本机测试不能替代 Windows 验证。
-- `dev` 的 Unix CLI 使用目录符号链接并保留日志等待流程。`remove` 在确认后删除真实版本目录。GPUI、协作插件和自动重启只在 Windows 启用。
+- `dev` 的 Linux CLI 和 GPUI 支持官方 x64 AppImage。Linux 用目录符号链接、日志等待和 GIO 回收站。协作插件和命名管道在 Windows 启用。其他 Unix 开发路径沿用原有行为。
 
 ## 2. 数据和命令约定
 
@@ -47,7 +47,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 ### GPUI 界面
 
 - Windows 上用 `--features gui` 构建两个可执行文件；`dvm.exe` 可以独立构建和运行。图形界面只调用同目录的 `dvm.exe`，在后台执行命令、读取结果和状态，继承同一组路径及识别环境变量。
-- 界面默认显式选择 `wait` 和 600 秒等待期限，允许选择其他策略。写操作须由表单确认；回收确认后才传 `--yes`。每次执行后重新读取版本和诊断。
+- 界面可用「创建空白版本」调用 `new`。界面默认显式选择 `wait` 和 600 秒等待期限，允许选择其他策略。写操作须由表单确认；回收确认后才传 `--yes`。每次执行后重新读取版本和诊断。
 - 通过关闭子进程的标准输入请求取消 `init`、`use`、`create` 和 `remove`，CLI 将请求传递到现有取消守卫。界面须等待已经开始的终止和回收返回；关闭界面不会强杀 CLI。界面的切换遵循第 7 节的插件握手和重启规则。
 
 ## 3. 文件操作与回滚
@@ -81,7 +81,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 - `tool/call` 必须等匹配的 `tool/result`。不能用回合或步骤切换清空工具调用。未闭合的当前标记被覆盖时按不确定处理。改事件规则时一并检查 `SessionState::apply`、`live_work`、工作汇总、`describe_work` 和测试样例。
 - 文件身份改变或截短时从头重放，不能只凭首尾指纹把新文件视为追加。轮询时即使长度和修改时间相同也要核对已读内容的首尾。冻结后从头重放所有日志，防止遗漏只改写中间的事件。保留原有活动状态直到重读成功。已知活动或不确定的日志消失、清空时必须阻断判定，直至恢复、超时或取消。
 - 当前进程未结算的后台作业重复注册同一 `jobId` 时按标记被覆盖处理。已知活动或不确定的日志重写后只剩会话头、空白或空帧时按清空处理，保留原状态。首次读到正常会话头不据此判为异常。
-- 对照 0.3.0-rc.5 的 v4 事件，已知的消息、请求和元数据记录不清除活动标记。审批、上下文压缩和 PTC 子工具分别按 `id`、`compactionId`、`subCallId` 配对，当前未结束项计入 `operations`，同时阻止自动停止、safe 和 wait。不得按命名空间或 `ignorable` 跳过未知事件。
+- 对照 0.3.0-rc.5 的 v4 事件，已知的消息、请求和元数据记录不清除活动标记。审批、上下文压缩和 PTC 子工具分别按 `id`、`compactionId`、`subCallId` 配对，0.4.0-rc.2 的 `command/run` 与 `command/done` 按 `commandId` 配对。当前未结束项计入 `operations`，同时阻止自动停止、safe 和 wait。不得按命名空间或 `ignorable` 跳过未知事件。
 - **safe** 要求没有在途工具、运行中的后台作业、排队消息、未结束的协作操作、不确定会话和扫描警告。允许回合或步骤未结束，终止会丢掉后续内存进度，已落盘的工具结果和文件仍在。
 - **wait** 另要求所有回合和步骤已结束。等待期间新增的消息也要计入。
 - 以上均为磁盘日志的启发式重放。DSH 升级可能改变事件，完全脱离日志的独立后台子进程无法靠重放跟踪。用户文档须保留这些边界。
@@ -123,9 +123,9 @@ cargo build --locked --release --features gui
 
 ## 7. Desktop 协作插件、连接桥与切换后重启
 
-本节描述当前源码，未包含在 v0.1.2 发布版中。已对照官方 Windows x64 Desktop 0.3.0-rc.5 随附的 app-boot、Cordis 4.2.1、Agent、Jobs 和会话持久化实现。升级时先核对发行包，不能仅凭上游开发分支确认兼容。dev 保留原有 Unix 日志停止流程，命名管道和重启仅在 Windows 启用。
+本节描述当前源码，未包含在 v0.1.2 发布版中。已对照官方 Windows x64 Desktop 0.3.0-rc.5 随附的 app-boot、Cordis 4.2.1、Agent、Jobs 和会话持久化实现。升级时先核对发行包，不能仅凭上游开发分支确认兼容。Linux 走第 8 节的日志停止流程。
 
-### 安装与卸载
+### 安装与卸载（Windows）
 
 - `init` / `adopt` 在停止前检查真实目录的 `package.json`。仅当 `dsh.profile.bundles` 同时含 `@deepseek-ai/dsh-base` 和 `@deepseek-ai/dsh-desktop-host` 时预检并自动安装。未识别时保留接管能力并提示跳过。确认停止并接管成功后再安装，插件安装失败单独说明已接管的版本。
 - 版本库锁和 Ctrl+C 保护覆盖插件变更。独立安装和移除要求先完全退出 Desktop。在真实版本根目录写入内嵌的 `dvm-bridge.mjs`，通过 `cordis.patch.yml` 的相对路径加载，下次启动生效。支持缺失、模板空列表和能无损追加的块列表。拒绝链接、YAML 别名、配置冲突和修改过的插件。单文件同目录暂存发布，第二步失败回滚第一步。移除保留用户配置。克隆后与 `status` 核对脚本及加载项，不能据此推断插件已运行。
@@ -142,3 +142,26 @@ cargo build --locked --release --features gui
 ### 验收
 
 隔离 profile 和假 Host 要覆盖实际管道、错误实例、旧通知、多个 Agent、维护期间的新消息、断开、取消、持久化异常和重启失败。核对发行包接口、运行 Node 假 Host 和 MSVC 交叉检查均不能替代 Windows 上的完整验证。
+
+## 8. Linux AppImage 开发验证
+
+本机 Ubuntu x86_64 通过 Gear Lever 管理 DeepSeek Harness Desktop `0.4.0-rc.2`。应用的启动链接为 `${XDG_DATA_HOME:-$HOME/.local/share}/deepseek-harness/launch`，本机指向 `$HOME/AppImages/deepseek_harness.appimage`。dvm 按此顺序查找，也接受 `DVM_DSH_EXE` 指定的绝对路径。Gear Lever 自定义目录且没有启动链接时，在启动 CLI 或 GUI 前设置该变量。
+
+- `DSH_HOME` 默认 `$HOME/.dsh`，版本库默认为其中的 `dvm`。已有的 `profiles/desktop` 接管后成为目录符号链接。实际文件路径按 Linux 大小写规则比较，活动版本名比较沿用第 2 节。创建和重命名拒绝占用只在 ASCII 大小写上有区别的已有名称。
+- `status` 显示启动路径和进程。dvm 结合启动文件与 Desktop Host 的 `APPDIR`、`APPIMAGE` 识别挂载目录中的 `deepseek-harness` 根进程。Chromium 子进程与 Host 归入同棵进程树，独立 FUSE 挂载进程由 AppImage 运行时清理。路径、身份、进程树或 `DSH_HOME` 无法核实时中止。发现不同实例时先手动退出多余实例。
+- 停止时用 `/proc` 的启动时钟计数确认身份，以 pidfd 发送 `SIGSTOP`、`SIGCONT`、`SIGKILL`，需要 Linux 5.3+。发出终止前确认线程已挂起，并执行第 5 节的冻结后日志复核。`safe`、`wait` 由磁盘日志判定。Linux 的 `init` 不安装协作插件。
+- 只有 `use` 实际结束进程并切换成功后尝试重开 Desktop，使用切换前核实的 AppImage 路径，保留 `DSH_HOME`，不重放旧参数。启动文件或链接已变更会拒绝重启。`--no-restart` 保持退出。
+- `remove` 在锁内复核非活动版本，再用 `gio trash` 移入桌面回收站。需要终端确认或 `--yes`。开始前可取消，开始后等待 GIO 返回。回收失败时报错并保留手动检查路径。还原前确认原位置没有同名目录。
+- 测试用临时 `DSH_HOME`、唯一的测试 marker 和假 Desktop。回收测试同时隔离 `HOME` 和 `XDG_DATA_HOME`。本机真实安装仅运行只读 `dvm status`。
+
+在 Ubuntu 上构建 GUI 需要 C/C++ 工具链、`pkg-config`、`libfontconfig1-dev`、`libfreetype-dev`、`libxcb1-dev`、`libxkbcommon-dev`、`libxkbcommon-x11-dev` 和 `libwayland-dev`。运行 GUI 需要 Wayland 或 X11 会话与可用的 Vulkan 驱动。回收需要提供 `gio` 的 `libglib2.0-bin`。CLI 可独立构建。
+
+```sh
+cargo build --locked --release --features gui
+cargo clippy --locked --features gui --all-targets -- -D warnings
+cargo test --locked --features gui
+./target/release/dvm status
+./target/release/dvmUI
+```
+
+两个 Linux 可执行文件名为 `dvm` 和 `dvmUI`，图形界面从同一目录读取 CLI。在独立终端确认 `dvm status` 显示正确路径。完全退出 Desktop 后可用 `dvm init` 接管，再使用 `dvm new`、`dvm create` 和 `dvm use`。手动还原普通目录时，先完全退出 Desktop 并核对要保留的版本，只用 `unlink` 移除已核实的 `profiles/desktop` 符号链接，再用 `mv` 将该版本移回入口路径。移动后调整内部绝对链接。

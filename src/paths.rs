@@ -22,8 +22,12 @@ impl Paths {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                env::var_os("USERPROFILE")
-                    .or_else(|| env::var_os("HOME"))
+                #[cfg(windows)]
+                let user_home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
+                #[cfg(not(windows))]
+                let user_home = env::var_os("HOME");
+                user_home
+                    .filter(|v| !v.is_empty())
                     .map(|h| PathBuf::from(h).join(".dsh"))
             })
             .ok_or_else(|| {
@@ -99,15 +103,23 @@ pub fn canonical_or_absolute(path: &Path) -> PathBuf {
 }
 
 pub fn is_path_within(path: &Path, ancestor: &Path) -> bool {
-    let path = PathBuf::from(display_path(&canonical_or_absolute(path)));
-    let ancestor = PathBuf::from(display_path(&canonical_or_absolute(ancestor)));
-    let path_parts: Vec<_> = path.components().collect();
-    let ancestor_parts: Vec<_> = ancestor.components().collect();
-    path_parts.len() >= ancestor_parts.len()
-        && path_parts.iter().zip(&ancestor_parts).all(|(p, a)| {
-            p.as_os_str().to_string_lossy().to_lowercase()
-                == a.as_os_str().to_string_lossy().to_lowercase()
-        })
+    let path = canonical_or_absolute(path);
+    let ancestor = canonical_or_absolute(ancestor);
+    #[cfg(not(windows))]
+    return path.starts_with(ancestor);
+
+    #[cfg(windows)]
+    {
+        let path = PathBuf::from(display_path(&path));
+        let ancestor = PathBuf::from(display_path(&ancestor));
+        let path_parts: Vec<_> = path.components().collect();
+        let ancestor_parts: Vec<_> = ancestor.components().collect();
+        path_parts.len() >= ancestor_parts.len()
+            && path_parts.iter().zip(&ancestor_parts).all(|(p, a)| {
+                p.as_os_str().to_string_lossy().to_lowercase()
+                    == a.as_os_str().to_string_lossy().to_lowercase()
+            })
+    }
 }
 
 pub struct StoreLock {
