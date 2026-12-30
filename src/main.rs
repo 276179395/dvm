@@ -33,11 +33,14 @@ use crate::util::{display_path, validate_name};
 #[derive(Parser, Debug)]
 #[command(
     name = "dvm",
+    bin_name = "dvm",
     version,
     about = "DeepSeek Harness Desktop profile 版本切换器",
-    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。"
+    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。\n另外提供图形界面 dvmUI.exe，与同目录的 dvm.exe 配合使用。"
 )]
 struct Cli {
+    #[arg(long, hide = true)]
+    cancel_on_stdin_close: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -106,7 +109,11 @@ enum Commands {
 
     /// 列出所有版本和当前的 desktop profile
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// 输出活动版本、入口状态和版本列表的 JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// 只输出当前版本名（未接管或链接异常时输出说明）
     #[command(visible_alias = "cur")]
@@ -144,13 +151,25 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.cancel_on_stdin_close {
+        match &cli.command {
+            Commands::Init { stop, .. }
+            | Commands::Adopt { stop, .. }
+            | Commands::Use { stop, .. }
+            | Commands::Create { stop, .. }
+                if stop.on_busy.is_some() => {}
+            Commands::Remove { yes: true, .. } => {}
+            _ => return Err("图形界面取消通道需要明确的 --on-busy 或 --yes。".into()),
+        }
+        busy::watch_cancellation_pipe()?;
+    }
     let paths = Paths::discover().map_err(|e| format!("无法确定 DSH 路径: {e}"))?;
     match cli.command {
         Commands::Init { name, stop } => cmd_adopt(&paths, &name, &stop),
         Commands::Adopt { name, stop } => cmd_adopt(&paths, &name, &stop),
         Commands::Use { name, stop } => cmd_use(&paths, &name, &stop),
         Commands::Create { name, from, stop } => cmd_create(&paths, &name, from.as_deref(), &stop),
-        Commands::List => cmd_list(&paths),
+        Commands::List { json } => cmd_list(&paths, json),
         Commands::Current => cmd_current(&paths),
         Commands::Status => cmd_status(&paths),
         Commands::Rename { old, new } => cmd_rename(&paths, &old, &new),
@@ -346,9 +365,24 @@ fn cmd_create(
     Ok(())
 }
 
-fn cmd_list(paths: &Paths) -> Result<(), String> {
+fn cmd_list(paths: &Paths, json: bool) -> Result<(), String> {
     let versions = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
     let active = current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "profile": display_path(&paths.profile),
+                "description": active.describe(),
+                "can_adopt": matches!(active, CurrentProfile::UnmanagedDir),
+                "versions": versions.iter().map(|name| serde_json::json!({
+                    "name": name,
+                    "active": active.is_active(name),
+                })).collect::<Vec<_>>(),
+            })
+        );
+        return Ok(());
+    }
     if versions.is_empty() {
         println!("还没有任何版本。运行 dvm init [名字] 接管当前 desktop profile。");
     } else {

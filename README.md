@@ -6,17 +6,24 @@
 
 > 目前仅支持 **Windows 10/11 x64**，使用 NTFS junction，不需要管理员权限或开发者模式。
 
-## 1. 用现成的 dvm.exe
+## 1. 安装和运行
 
 ### 1.1 准备
 
-你需要：
-
 - 已安装并至少启动过一次官方 DSH Desktop，这样 profile 目录已经存在。
-- 从 [GitHub Releases](https://github.com/276179395/dvm/releases/latest) 下载的 `dvm.exe`；也可以按[第 6 节](#6-用-rust-从源码构建)自行构建。
-- 一个**独立于 DSH Desktop 的终端**，例如 Windows Terminal、PowerShell 或 cmd。不要在 DSH 自己的终端或工具里运行切换命令：dvm 会先结束整个 DSH 进程树，如果在树内运行就会先杀掉自己，因此它会直接拒绝。
+- 从 [GitHub Releases](https://github.com/276179395/dvm/releases/latest) 下载程序，或按[第 6 节](#6-用-rust-从源码构建)自行构建。使用图形界面时，请将 `dvmUI.exe` 和 `dvm.exe` 放在同一目录。仅使用命令行时只需 `dvm.exe`。
 
-以下示例假设 `dvm` 已经可以直接调用。如果还没有加入 `PATH`，请把 `dvm` 换成实际的 `dvm.exe` 路径。例如从 Release 下载后放到 `C:\path\to\dvm`，就在该目录中运行：
+#### 图形界面
+
+从资源管理器双击 `dvmUI.exe`。在「版本管理」中查看当前 profile、接管现有目录、创建副本，或切换、重命名、回收版本。「Desktop 诊断」显示路径、进程和工作状态，也可查看上一次操作的命令输出。
+
+需要处理正在运行的 Desktop 时，界面默认选择「等待任务完成」（`wait`），最长等待 600 秒。可在表单中调整期限，或明确选择「等待安全点」（`safe`）或「立即结束」（`kill`）。如需中断，点击「请求取消」并等待命令返回。写操作返回后就可以关闭窗口。已经开始的终止或回收可能继续，请以命令输出和刷新后的状态为准。如果本次操作结束了 Desktop，请手动打开它。
+
+#### 命令行
+
+请使用**独立于 DSH Desktop 的终端**，例如 Windows Terminal、PowerShell 或 cmd。dvm 会拒绝从 Desktop 进程树内执行需要停止 Desktop 的命令。
+
+以下示例假设 `dvm` 已经可以直接调用。如果还没有加入 `PATH`，请使用 `dvm.exe` 的实际路径。例如从 Release 下载后放到 `C:\path\to\dvm`，就在该目录中运行：
 
 ```powershell
 cd C:\path\to\dvm
@@ -24,7 +31,7 @@ cd C:\path\to\dvm
 .\dvm.exe status
 ```
 
-如果希望以后直接输入 `dvm`，可以把 `dvm.exe` 放到 `%USERPROFILE%\bin` 并把这个目录加入用户环境变量。下面把 `dvm` 换成实际路径：Release 下载的 `dvm.exe`，或从源码构建的 `target\release\dvm.exe`。这段只需执行一次，然后打开新终端：
+如果希望以后直接输入 `dvm`，可以把 `dvm.exe` 放到 `%USERPROFILE%\bin` 并把这个目录加入用户环境变量。下面使用 Release 下载的 `dvm.exe` 或从源码构建的 `target\release\dvm.exe` 的实际路径。这段只需执行一次，然后打开新终端：
 
 ```powershell
 $dvm = 'C:\path\to\dvm.exe'
@@ -93,7 +100,7 @@ dvm use default
 | `dvm init [名字]` / `dvm adopt <名字>` | 接管尚未受管的真实 `desktop` 目录；名字默认 `default`。已经是链接或不存在时报错。 |
 | `dvm use <名字>` / `dvm switch <名字>` | 把 `desktop` 链接切到已有版本。版本不存在等错误会在结束 Desktop **之前**检查；已激活时是无操作。只切链接，不启动 Desktop。 |
 | `dvm create <名字> [--from <来源>]` / `dvm clone ...` | 从当前 profile 或指定来源复制一个新版本；来源可以是版本名，也可以是路径。新版本不会自动激活。 |
-| `dvm list` / `dvm ls` | 列出所有版本，`*` 标出当前版本；未接管的真实目录、悬空或未知链接也会显示。 |
+| `dvm list` / `dvm ls` | 列出所有版本，`*` 标出当前版本；未接管的真实目录、悬空或未知链接也会显示。加 `--json` 输出供程序读取的版本列表和入口状态。 |
 | `dvm current` / `dvm cur` | 输出当前版本名。 |
 | `dvm status` / `dvm st` | 只读检查路径和进程。只有检测到单棵 Desktop 进程树时才判定工作状态。 |
 | `dvm rename <旧名> <新名>` | 重命名未激活的版本，并更新版本内部的绝对链接。 |
@@ -234,7 +241,7 @@ dvm 无法确认这些进程树各自使用哪份日志。即使指定 `--on-bus
 
 ### 还原为普通目录（卸载 dvm）
 
-dvm 没有常驻服务，也不写注册表。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。**请先检查版本内部是否有指向该版本目录的绝对链接。** 手动移动目录会使这些链接失效。若有此类链接，请先备份并记录其目标，移动后改指新位置，确认插件可用前保留备份。若希望直接保留链接和版本目录，可以只移除 `dvm.exe`。
+dvm 没有常驻服务，也不写注册表。若要不再使用它，先**完全退出 Desktop**，确认要保留的版本目录，再把 `profiles\desktop` 的 junction 移除，并把该版本的真实目录移回原位。**请先检查版本内部是否有指向该版本目录的绝对链接。** 手动移动目录会使这些链接失效。若有此类链接，请先备份并记录其目标，移动后改指新位置，确认插件可用前保留备份。若希望直接保留链接和版本目录，可以只移除 `dvmUI.exe` 和 `dvm.exe`。
 
 以下示例假设使用默认路径，要还原的是 `default`，且已确认没有需要调整的内部绝对链接。
 
@@ -247,7 +254,7 @@ Move-Item "$env:USERPROFILE\.dsh\dvm\versions\default" `
           "$env:USERPROFILE\.dsh\profiles\desktop"
 ```
 
-确认 Desktop 恢复正常后，才可以删除不再需要的 `%USERPROFILE%\.dsh\dvm` 和 `dvm.exe`。如果设置过 `DVM_HOME`、`DSH_HOME`，请使用对应的实际路径。不要用递归删除命令直接删除一个 junction。
+确认 Desktop 恢复正常后，才可以删除不再需要的 `%USERPROFILE%\.dsh\dvm` 和这两个可执行文件。如果设置过 `DVM_HOME`、`DSH_HOME`，请使用对应的实际路径。不要用递归删除命令直接删除一个 junction。
 
 ## 6. 用 Rust 从源码构建
 
@@ -264,36 +271,31 @@ cd dvm
 
 ### 6.2 构建和运行
 
-在仓库根目录：
+在仓库根目录构建图形界面和命令行：
 
 ```powershell
-cargo build --release
-
-# release 产物
+cargo build --locked --release --features gui
 .\target\release\dvm.exe --version
-.\target\release\dvm.exe --help
-
-# 不构建 release 也可以直接运行
-cargo run -- --help
+.\target\release\dvmUI.exe
 ```
 
-release 二进制是 `target\release\dvm.exe`，可以按 1.1 节的两种方式直接运行或放入 `PATH`。也可以让 Cargo 安装到它自己的 bin 目录（通常已经在用户 `PATH` 中）：
+只构建或安装命令行时，可以省略 `gui` 功能：
 
 ```powershell
-cargo install --path . --locked
-# 已安装过且改了源码时：
-cargo install --path . --locked --force
+cargo build --locked --release --bin dvm
+cargo run -- --help
+cargo install --path . --locked --bin dvm
 ```
 
-之后在新终端里用 `dvm --version` 验证。`cargo install` 不会替你接管 profile，首次使用仍然要运行 `dvm init`。
+使用 `cargo install --path . --locked --features gui` 可将两个程序一起安装到 Cargo 的 bin 目录。安装完成后可从资源管理器打开 `dvmUI.exe`，或在独立终端运行 `dvm --help`。
 
 ### 6.3 修改源码后的检查
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --locked --features gui --all-targets -- -D warnings
+cargo test --locked --features gui
+cargo build --locked --release --features gui
 ```
 
 单元测试和端到端测试都使用临时 `DSH_HOME`；端到端测试用带标记的假 Desktop 进程，不会接触真实 profile，也不会结束真实 Desktop。源码结构、切换与等待机制的维护约束见 [AGENTS.md](AGENTS.md)。

@@ -9,6 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -16,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const DVM: &str = env!("CARGO_BIN_EXE_dvm");
 
@@ -463,6 +465,63 @@ fn deadline_beats_a_long_poll_even_if_work_finishes_late() {
     assert!(rest.contains("超时"), "{rest}");
     assert!(fake.is_alive());
     env.assert_uses("default");
+}
+
+#[test]
+fn gui_pipe_close_cancels_wait_without_stopping_desktop() {
+    let marker = format!("DVM_TEST_MARKER_GUI_CANCEL_{}", std::process::id());
+    let env = Env::new(&marker);
+    let mut fake = FakePid::spawn(&marker);
+    append_busy(&session_path(&env), now_ms());
+    let mut cli = env
+        .command(&[
+            "--cancel-on-stdin-close",
+            "use",
+            "--on-busy",
+            "wait",
+            "--timeout",
+            "10",
+            "--",
+            "work",
+        ])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = std::io::BufReader::new(cli.stderr.take().unwrap());
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut first).unwrap();
+    assert!(first.contains("等待"), "{first}");
+    drop(cli.stdin.take());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert!(!cli.wait().unwrap().success());
+    assert!(rest.contains("收到取消请求"), "{rest}");
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn list_json_marks_the_selected_version() {
+    let marker = format!("DVM_TEST_MARKER_GUI_LIST_{}", std::process::id());
+    let env = Env::new(&marker);
+    let output = env.run(&["list", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["can_adopt"], false);
+    assert_eq!(
+        report["profile"],
+        env.home.join("profiles").join("desktop").to_str().unwrap()
+    );
+    assert_eq!(
+        report["versions"],
+        json!([
+            {"name": "default", "active": true},
+            {"name": "work", "active": false},
+        ])
+    );
 }
 
 // Run a second copy of this test as the marked parent. Only its unmarked

@@ -12,7 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,21 +28,25 @@ jobs:
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt,clippy
       - run: rustup default stable-x86_64-pc-windows-msvc
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - name: Check binary and calculate SHA-256
+      - run: cargo clippy --locked --features gui --all-targets -- -D warnings
+      - run: cargo test --locked --features gui
+      - run: cargo build --locked --release --features gui
+      - name: Check CLI and calculate SHA-256
         working-directory: target/release
         run: |
           .\dvm.exe --version
           if ($LASTEXITCODE -ne 0) { throw "dvm.exe failed to start" }
-          $hash = (Get-FileHash dvm.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  dvm.exe" | Set-Content dvm.exe.sha256 -Encoding ascii -NoNewline
+          foreach ($binary in 'dvmUI.exe', 'dvm.exe') {
+            $hash = (Get-FileHash $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $binary" | Set-Content "$binary.sha256" -Encoding ascii -NoNewline
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dvm-windows-x64
           if-no-files-found: error
           path: |
+            target/release/dvmUI.exe
+            target/release/dvmUI.exe.sha256
             target/release/dvm.exe
             target/release/dvm.exe.sha256
 
@@ -57,16 +61,16 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dvm-windows-x64
-      - name: Publish verified Windows binary
+      - name: Publish verified Windows binaries
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check dvm.exe.sha256
+          sha256sum --check dvmUI.exe.sha256 dvm.exe.sha256
           tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq 'select(.object.type == "tag") | .object.sha')
           test -n "$tag_sha"
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" |
             jq -er --arg sha "$GITHUB_SHA" 'select(.object.sha == $sha) | .message' > release-notes.md
           test -s release-notes.md
-          gh release create "$GITHUB_REF_NAME" dvm.exe dvm.exe.sha256 \
+          gh release create "$GITHUB_REF_NAME" dvmUI.exe dvmUI.exe.sha256 dvm.exe dvm.exe.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file release-notes.md \
             --title "dvm $GITHUB_REF_NAME"

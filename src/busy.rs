@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -66,8 +66,31 @@ pub fn describe_work(t: WorkTotals) -> String {
 // roll back or resume/kill deliberately. Outside guarded operations it keeps
 // the default exit behaviour.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static CANCEL_PIPE: OnceLock<AtomicBool> = OnceLock::new();
 static HANDLER_ARMED: AtomicBool = AtomicBool::new(false);
 static HANDLER_INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+
+pub fn watch_cancellation_pipe() -> Result<(), String> {
+    let closed = CANCEL_PIPE.get_or_init(|| AtomicBool::new(false));
+    thread::Builder::new()
+        .name("dvm-gui-cancel".into())
+        .spawn(|| {
+            let _ = io::copy(&mut io::stdin().lock().take(1), &mut io::sink());
+            closed.store(true, Ordering::SeqCst);
+        })
+        .map_err(|e| format!("无法监听图形界面的取消请求: {e}"))?;
+    Ok(())
+}
+
+fn cancellation_requested() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst) || pipe_closed()
+}
+
+fn pipe_closed() -> bool {
+    CANCEL_PIPE
+        .get()
+        .is_some_and(|closed| closed.load(Ordering::SeqCst))
+}
 
 fn install_interrupt_handler() -> Result<(), String> {
     HANDLER_INSTALLED
@@ -102,7 +125,7 @@ impl InterruptGuard {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if INTERRUPTED.load(Ordering::SeqCst) {
+        if cancellation_requested() {
             Err(interrupted_error())
         } else {
             Ok(())
@@ -120,6 +143,9 @@ impl Drop for InterruptGuard {
 }
 
 fn interrupted_error() -> String {
+    if pipe_closed() {
+        return "收到取消请求，profile 未改动。".into();
+    }
     "已取消（Ctrl+C），profile 未改动。".into()
 }
 
@@ -177,7 +203,7 @@ fn wait_deadline(choice: BusyChoice, timeout: Option<u64>) -> Result<Option<Inst
 }
 
 fn check_wait(deadline: Option<Instant>) -> Result<(), String> {
-    if INTERRUPTED.load(Ordering::SeqCst) {
+    if cancellation_requested() {
         return Err(interrupted_error());
     }
     if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -212,7 +238,7 @@ fn stop_with_finder(
     if finder.is_inside_dsh(&initial_proc) {
         return Err(
             "dvm 自己是当前 DSH Desktop 进程树的后代（例如在 DSH 的终端/工具里运行）。\
-             结束 DSH 会杀死 dvm 自己，因此无法从这里安全切换；请在 Windows 终端、PowerShell 或 cmd 中运行 dvm。"
+             结束 DSH 会杀死 dvm 自己，因此无法从这里安全切换；请从资源管理器打开 dvmUI.exe，或在独立终端运行 dvm。"
                 .into(),
         );
     }
@@ -354,8 +380,11 @@ fn stop_with_finder(
                 if post.is_running() {
                     return Err("刚结束旧的 DSH 进程树后，又检测到新的 DSH Desktop 在运行；为安全起见未继续操作，请重试".into());
                 }
-                if INTERRUPTED.load(Ordering::SeqCst) {
-                    return Err("已取消（Ctrl+C）：DSH Desktop 进程树已结束，但 profile 未改动；重新打开桌面端即可恢复。".into());
+                if cancellation_requested() {
+                    return Err(format!(
+                        "{} DSH Desktop 进程树已结束，请重新打开桌面端。",
+                        interrupted_error()
+                    ));
                 }
                 return Ok(StopReport {
                     was_running: true,
@@ -367,7 +396,7 @@ fn stop_with_finder(
             }
             if auto_idle {
                 tree.resume()?;
-                if INTERRUPTED.load(Ordering::SeqCst) {
+                if cancellation_requested() {
                     return Err(interrupted_error());
                 }
                 if opts.on_busy.is_none() {
@@ -382,20 +411,25 @@ fn stop_with_finder(
             retries = 0;
             // Not at the requested state after all. Let the agent continue.
             tree.resume()?;
-            if INTERRUPTED.load(Ordering::SeqCst) {
+            if cancellation_requested() {
                 return Err(interrupted_error());
             }
         }
 
         check_wait(deadline)?;
         if !announced_wait {
+            let cancel_hint = if CANCEL_PIPE.get().is_some() {
+                "点击「请求取消」"
+            } else {
+                "按 Ctrl+C 取消"
+            };
             match choice {
                 BusyChoice::Kill => {}
                 BusyChoice::Safe => eprintln!(
-                    "等待安全点（无在途工具调用、无运行中后台任务和排队消息）… 按 Ctrl+C 取消，profile 不会改变。"
+                    "等待安全点（无在途工具调用、无运行中后台任务和排队消息）… {cancel_hint}，profile 不会改变。"
                 ),
                 BusyChoice::Wait => {
-                    eprintln!("等待当前任务全部完成… 按 Ctrl+C 取消，profile 不会改变。")
+                    eprintln!("等待当前任务全部完成… {cancel_hint}，profile 不会改变。")
                 }
             }
             announced_wait = true;

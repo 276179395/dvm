@@ -4,7 +4,7 @@
 
 ## 1. 工作边界
 
-- dvm 是独立的 Rust CLI，通过 NTFS junction 管理官方 DeepSeek Harness Desktop 固定读取的 `profiles/desktop`。不修改 DSH 本体或安装目录，不管理 `dsh --profile web` 等其他独立实例。用户界面和文档以中文为主，错误应给出可操作的提示。
+- dvm 提供独立的 Rust CLI（`dvm.exe`）和 GPUI 图形界面（`dvmUI.exe`），通过 NTFS junction 管理官方 DeepSeek Harness Desktop 固定读取的 `profiles/desktop`。不修改 DSH 本体或安装目录，不管理 `dsh --profile web` 等其他独立实例。用户界面和文档以中文为主，错误应给出可操作的提示。
 - 发布目标仅限 Windows 10/11 x64 + MSVC。项目采用 MIT 许可证，修改、分发时保留 `LICENSE` 中的版权与许可声明。
 - **测试禁止操作真实的 `%USERPROFILE%\.dsh` 或结束真实 Desktop。** 代理本身可能就在 Desktop 进程树中。文件测试用 `tempfile`，CLI 测试显式设置临时 `DSH_HOME`、清除继承的 `DVM_HOME` 和 `DVM_DSH_EXE`，用唯一的 `DVM_DSH_CMDLINE_MARKER` 识别假 Desktop。对真实安装最多手动运行只读的 `dvm status`。
 - 状态不明时优先等待或报错。不得为缩短测试时间放宽 `safe` / `wait`。磁盘日志不能提供事务性 checkpoint，终止 Desktop、切换链接和重新启动也不构成原子操作。
@@ -34,11 +34,17 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 | `init [NAME]` / `adopt NAME` | `init` 默认名为 `default`。只接管真实存在、尚未受管的目录。缺失、链接、未知类型或目标被占用均拒绝。 |
 | `use NAME` / `switch NAME` | 先检查目标和当前状态，持锁后复查。已激活则无操作，目标不存在等错误必须在停止 Desktop 前报出。仅切链接，不启动 Desktop。 |
 | `create NAME [--from NAME_OR_PATH]` / `clone` | 复制当前 profile、指定版本或路径，不激活。仅当来源位于活动 profile 内才走停止流程，复制非活动版本不能结束 Desktop。 |
-| `list` / `ls`、`current` / `cur`、`status` / `st` | 只读。`list` 标出活动版本并显示未接管、悬空或未知链接。`status` 显示路径、识别方式和进程状态，仅检测到单棵 Desktop 进程树时判定工作状态。版本库读取错误须明确报告。 |
+| `list` / `ls`、`current` / `cur`、`status` / `st` | 只读。`list` 标出活动版本并显示未接管、悬空或未知链接。`status` 显示路径、识别方式和进程状态，仅检测到单棵 Desktop 进程树时判定工作状态。版本库读取错误须明确报告。`list --json` 提供入口描述、接管状态及版本的活动标记。 |
 | `rename OLD NEW` | 只重命名已存在的非活动版本。即使新旧名字相同，也要先验证源版本和活动状态。 |
 | `remove NAME` / `rm` | 只把非活动版本移入 Windows 回收站。需要交互确认或 `--yes` / `-y`，非交互无确认必须拒绝。回收失败禁止回退到永久删除。 |
 
 `init`、`adopt`、`use`、`create` 共享 `--on-busy <kill|safe|wait>`、`--timeout <秒>`（正整数）和 `--poll-ms <毫秒>`（默认 50，范围 20–5000）。入口在 `src/main.rs`，停止策略在 `src/busy.rs`。修改选项时同步 `StopArgs`、`StopOptions`、帮助、文档和回归测试。
+
+### GPUI 界面
+
+- Windows 上用 `--features gui` 构建两个可执行文件；`dvm.exe` 可以独立构建和运行。图形界面只调用同目录的 `dvm.exe`，在后台执行命令、读取结果和状态，继承同一组路径及识别环境变量。
+- 界面默认显式选择 `wait` 和 600 秒等待期限，允许选择其他策略。写操作须由表单确认；回收确认后才传 `--yes`。每次执行后重新读取版本和诊断。
+- 通过关闭子进程的标准输入请求取消 `init`、`use`、`create` 和 `remove`，CLI 将请求传递到现有取消守卫。界面须等待已经开始的终止和回收返回；关闭界面不会强杀 CLI。切换后由用户手动打开 Desktop。
 
 ## 3. 文件操作与回滚
 
@@ -79,6 +85,7 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 
 | 模块 | 职责和重点回归 |
 | --- | --- |
+| `src/gui/` | GPUI 界面、CLI 子进程通信、取消和结果刷新 |
 | `src/main.rs`、`src/util.rs` | clap 命令与别名、状态输出、版本名、路径显示和时间 |
 | `src/paths.rs` | 环境变量、活动来源判断、fs2 版本库锁 |
 | `src/recycle.rs` | Windows 回收站、调用前取消、回收和还原后文件与 junction 完整性 |
@@ -91,12 +98,12 @@ $DSH_HOME/                         默认 %USERPROFILE%\.dsh
 
 ```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --locked --features gui --all-targets -- -D warnings
+cargo test --locked --features gui
+cargo build --locked --release --features gui
 ```
 
-- 发布产物是 `target\release\dvm.exe`。以 `cargo test -- --list` 核对当前平台可用测试，不把其他平台跳过的测试算作通过。
+- 发布产物是 `target\release\dvmUI.exe` 与同目录的 `dvm.exe`。以 `cargo test -- --list` 核对当前平台可用测试，不把其他平台跳过的测试算作通过。
 - 常规测试不向系统回收站投放项目。手动运行 `cargo test --locked --bin dvm recycle_and_restore_temp_directory -- --ignored` 仅回收临时测试目录，并立即还原该次调用返回的项目。
 - 假 Desktop 测试要同时验证进程、链接和文件内容。冻结后注入活动的测试还要确认假进程恢复执行。失败测试应检查临时路径清理、备份和原目录内容。
 - 交叉编译与 Clippy 不能证明 Windows API 行为。无法在 Windows 实测时，明确列出已执行项目和待验证项目，不得把交叉检查报告为实机通过。
@@ -104,7 +111,7 @@ cargo build --release
 
 ### Windows 发布
 
-推送 `main` 或手动运行 `.github/workflows/windows.yml` 会在 Windows x64 上检查、测试、构建并生成构建附件。发布前同步修改 `Cargo.toml` 与 `Cargo.lock` 中 dvm 的版本号，确认目标提交的 Windows 检查通过后，再推送对应的附注标签（例如 `v0.1.2`）。标签附注用作发布说明，只列已交付内容。推送版本标签会重新校验版本并构建，通过后自动创建 GitHub Release，上传 `dvm.exe` 和 `dvm.exe.sha256`。发布后核对附件与摘要。
+推送 `main` 或手动运行 `.github/workflows/windows.yml` 会在 Windows x64 上检查、测试、构建并生成构建附件。发布前同步修改 `Cargo.toml` 与 `Cargo.lock` 中 dvm 的版本号，确认目标提交的 Windows 检查通过后，再推送对应的附注标签（例如 `v0.1.2`）。标签附注用作发布说明，只列已交付内容。推送版本标签会重新校验版本并构建，通过后自动创建 GitHub Release，上传 `dvmUI.exe`、`dvm.exe` 和各自的 `.sha256`。发布后核对附件与摘要。
 
 ## 7. 待实现：Desktop 协作插件、连接桥与切换后重启
 
