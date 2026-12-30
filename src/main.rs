@@ -25,6 +25,8 @@ mod log;
 mod paths;
 mod plugin;
 mod process;
+#[cfg(windows)]
+mod recycle;
 mod store;
 mod util;
 
@@ -51,11 +53,14 @@ use crate::util::{display_path, validate_name};
 #[derive(Parser, Debug)]
 #[command(
     name = "dvm",
+    bin_name = "dvm",
     version,
     about = "DeepSeek Harness Desktop profile 版本切换器",
-    long_about = "dvm 用 NTFS 目录连接（junction）把 $DSH_HOME/profiles/desktop\n指向版本库中的某个 profile 变体。切换前它会先定位并结束正在使用 profile 的 Desktop 进程树；\n如果 agent 还有活动任务，会让你选择 kill、等到安全点 safe，或等任务完成 wait。use 的 safe/wait 需要当前版本已加载 dvm-bridge。"
+    long_about = "为 DeepSeek Harness Desktop 切换多套插件和模型偏好。各 profile 共享 DSH 全局 API 凭据。\n首次使用请先退出 Desktop，运行 dvm init 接管现有配置。用 new 创建空白配置，create 复制配置，use 切换。\n切换时可能会关闭 Desktop。运行中使用 use 的 safe/wait 需要当前版本已加载 dvm-bridge。\n图形界面 dvmUI.exe 与同目录的 dvm.exe 配合使用。"
 )]
 struct Cli {
+    #[arg(long, hide = true)]
+    cancel_on_stdin_close: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -88,7 +93,7 @@ impl StopArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 把当前真实的 desktop profile 收进版本库（默认名字 default），在原位置留下目录链接，并为兼容的 profile 安装 dvm-bridge
+    /// 接管真实 desktop 目录（默认名 default），为兼容的 profile 安装 dvm-bridge。DVM_HOME 不能在 profile 内
     Init {
         /// 保存当前 profile 的版本名
         #[arg(default_value = "default")]
@@ -124,9 +129,14 @@ enum Commands {
     ///
     /// 新版本是空目录，不安装 dvm-bridge。切换后由 Desktop 首次启动时初始化。
     /// DSH_HOME 和环境变量中的全局 API 配置仍可用。用 dvm use <名字> 激活。
+    /// 拒绝补齐悬空的 desktop 入口。
     New { name: String },
 
-    /// 从当前 profile 或指定来源复制出新版本，保留目录链接并核对 dvm-bridge
+    /// 复制当前 profile 或指定来源的插件和设置，不自动切换
+    ///
+    /// 按目录复制，写在文件中的密钥也会复制。全局 API 凭据仍由 DSH 共享。
+    /// 从正在使用的 profile 复制时会先关闭 Desktop，完成后请手动打开。
+    /// 保留目录链接并核对副本的 dvm-bridge 安装情况。拒绝补齐悬空的 desktop 入口。
     #[command(visible_alias = "clone")]
     Create {
         name: String,
@@ -145,24 +155,39 @@ enum Commands {
 
     /// 列出所有版本和当前的 desktop profile
     #[command(visible_alias = "ls")]
-    List,
+    List {
+        /// 输出活动版本、入口状态和版本列表的 JSON
+        #[arg(long)]
+        json: bool,
+    },
 
     /// 只输出当前版本名（未接管或链接异常时输出说明）
     #[command(visible_alias = "cur")]
     Current,
 
-    /// 显示路径、插件安装情况、Desktop 进程和 Agent 日志状态（只读，不结束任何进程）
+    /// 只读显示路径、插件安装情况和进程。仅检测到单个 Desktop 进程树时判定工作状态
     #[command(visible_alias = "st")]
     Status,
 
-    /// 重命名一个未激活的版本
+    /// 重命名非活动版本，拒绝影响 desktop 入口或补齐悬空链接
     Rename { old: String, new: String },
 
-    /// 删除一个未激活的版本（需要 --yes 或在终端确认）
+    #[cfg_attr(
+        windows,
+        command(
+            about = "将非活动版本移入 Windows 回收站。无法回收时不改用永久删除",
+            long_about = "将非活动版本移入 Windows 回收站。无法回收时不改用永久删除。需要终端确认或 --yes。开始回收前可按 Ctrl+C 取消，开始后等待系统返回。还原前请确认原位置没有同名版本。"
+        )
+    )]
+    #[cfg_attr(
+        unix,
+        command(about = "永久删除一个未激活的版本（需要 --yes 或在终端确认）")
+    )]
     #[command(visible_alias = "rm")]
     Remove {
         name: String,
-        /// 不询问确认，直接删除版本目录
+        #[cfg_attr(windows, arg(help = "跳过确认，仍只移入回收站"))]
+        #[cfg_attr(unix, arg(help = "不询问确认，直接删除版本目录"))]
         #[arg(long, short)]
         yes: bool,
     },
@@ -188,6 +213,18 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.cancel_on_stdin_close {
+        match &cli.command {
+            Commands::Init { stop, .. }
+            | Commands::Adopt { stop, .. }
+            | Commands::Use { stop, .. }
+            | Commands::Create { stop, .. }
+                if stop.on_busy.is_some() => {}
+            Commands::Remove { yes: true, .. } => {}
+            _ => return Err("图形界面取消通道需要明确的 --on-busy 或 --yes。".into()),
+        }
+        busy::watch_cancellation_pipe()?;
+    }
     let paths = Paths::discover().map_err(|e| format!("无法确定 DSH 路径: {e}"))?;
     match cli.command {
         Commands::Init { name, stop } => cmd_adopt(&paths, &name, &stop),
@@ -200,7 +237,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Plugin { action } => cmd_plugin(&paths, action),
         Commands::New { name } => cmd_new(&paths, &name),
         Commands::Create { name, from, stop } => cmd_create(&paths, &name, from.as_deref(), &stop),
-        Commands::List => cmd_list(&paths),
+        Commands::List { json } => cmd_list(&paths, json),
         Commands::Current => cmd_current(&paths),
         Commands::Status => cmd_status(&paths),
         Commands::Rename { old, new } => cmd_rename(&paths, &old, &new),
@@ -218,7 +255,7 @@ fn cmd_plugin(paths: &Paths, action: PluginAction) -> Result<(), String> {
     };
     validate_name(&name)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    if !version_exists(paths, &name) {
+    if !version_exists(paths, &name)? {
         return Err(format!("版本 '{name}' 不存在或不是真实目录"));
     }
     let guard = InterruptGuard::arm_fresh()?;
@@ -240,7 +277,7 @@ fn cmd_plugin(paths: &Paths, action: PluginAction) -> Result<(), String> {
 fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
     validate_name(name)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    if version_exists(paths, name) {
+    if version_exists(paths, name)? {
         return Err(format!(
             "版本 '{name}' 已存在；如需使用它请运行 dvm use {name}"
         ));
@@ -311,8 +348,8 @@ fn cmd_adopt(paths: &Paths, name: &str, stop: &StopArgs) -> Result<(), String> {
 
 fn preflight_use(paths: &Paths, name: &str) -> Result<bool, String> {
     validate_name(name)?;
-    if !version_exists(paths, name) {
-        let available = list_versions(paths).unwrap_or_default();
+    if !version_exists(paths, name)? {
+        let available = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
         return Err(if available.is_empty() {
             "版本库为空；请先运行 dvm init [名字] 接管当前 desktop profile".into()
         } else {
@@ -406,7 +443,7 @@ fn cmd_create(
 ) -> Result<(), String> {
     validate_name(name)?;
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    if version_exists(paths, name) {
+    if version_exists(paths, name)? {
         return Err(format!("版本 '{name}' 已存在"));
     }
     if version_occupied(paths, name)? {
@@ -414,9 +451,10 @@ fn cmd_create(
             "版本 '{name}' 的目标路径已被占用（存在非受管条目）；请先清理该路径或换一个名字"
         ));
     }
+    store::ensure_inactive(paths, name)?;
     let source: PathBuf = match from {
         Some(raw) => {
-            if validate_name(raw).is_ok() && version_exists(paths, raw) {
+            if validate_name(raw).is_ok() && version_exists(paths, raw)? {
                 paths.version(raw)
             } else {
                 let p = PathBuf::from(raw);
@@ -472,9 +510,24 @@ fn cmd_create(
     Ok(())
 }
 
-fn cmd_list(paths: &Paths) -> Result<(), String> {
+fn cmd_list(paths: &Paths, json: bool) -> Result<(), String> {
     let versions = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
     let active = current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "profile": display_path(&paths.profile),
+                "description": active.describe(),
+                "can_adopt": matches!(active, CurrentProfile::UnmanagedDir),
+                "versions": versions.iter().map(|name| serde_json::json!({
+                    "name": name,
+                    "active": active.is_active(name),
+                })).collect::<Vec<_>>(),
+            })
+        );
+        return Ok(());
+    }
     if versions.is_empty() {
         println!("还没有任何版本。运行 dvm init [名字] 接管当前 desktop profile。");
     } else {
@@ -500,7 +553,7 @@ fn cmd_current(paths: &Paths) -> Result<(), String> {
 fn cmd_status(paths: &Paths) -> Result<(), String> {
     print_paths(paths);
     let current = current_profile(paths).map_err(|e| format!("无法检查 desktop profile: {e}"))?;
-    let versions = list_versions(paths).unwrap_or_default();
+    let versions = list_versions(paths).map_err(|e| format!("无法读取版本库: {e}"))?;
     println!("当前版本：{}", current.describe());
     println!("版本库版本数：{}", versions.len());
     if let CurrentProfile::Managed(name) = &current {
@@ -535,7 +588,10 @@ fn cmd_status(paths: &Paths) -> Result<(), String> {
         snap.family.len()
     );
     if snap.roots.len() > 1 {
-        println!("注意：检测到多个独立的 Desktop 进程树，停止操作将被拒绝。");
+        println!(
+            "注意：检测到多个独立的 Desktop 进程树，停止操作将被拒绝。无法确定各实例对应的日志，跳过工作状态判定。"
+        );
+        return Ok(());
     }
     if finder.is_inside_dsh(&snap) {
         println!(
@@ -633,21 +689,19 @@ fn cmd_rename(paths: &Paths, old: &str, new: &str) -> Result<(), String> {
 
 fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
     validate_name(name)?;
-    if !version_exists(paths, name) {
+    if !version_exists(paths, name)? {
         return Err(format!("版本 '{name}' 不存在"));
     }
-    if current_profile(paths)
-        .map_err(|e| e.to_string())?
-        .is_active(name)
-    {
-        return Err(format!("版本 '{name}' 正在使用中；请先切换到其他版本"));
-    }
+    store::ensure_inactive(paths, name)?;
     if !yes {
         if !io::stdin().is_terminal() {
             return Err("删除版本需要确认；非交互模式请添加 --yes".into());
         }
+        #[cfg(windows)]
+        eprint!("确定要将版本 '{name}' 移入 Windows 回收站吗？[y/N]: ");
+        #[cfg(unix)]
         eprint!("确定要永久删除版本 '{name}' 吗？此操作不可撤销 [y/N]: ");
-        io::stderr().flush().ok();
+        io::stderr().flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         io::stdin()
             .read_line(&mut line)
@@ -658,8 +712,21 @@ fn cmd_remove(paths: &Paths, name: &str, yes: bool) -> Result<(), String> {
         }
     }
     let _lock = StoreLock::acquire(paths).map_err(|e| format!("无法锁定版本库: {e}"))?;
-    remove_version(paths, name)?;
-    println!("已删除版本 '{name}'。");
+    let interrupt = InterruptGuard::arm()?;
+    #[cfg(windows)]
+    {
+        remove_version(paths, name, |path| recycle::recycle(path, &interrupt))?;
+        println!("已将版本 '{name}' 移入 Windows 回收站。可在回收站中还原到原位置。");
+    }
+    #[cfg(unix)]
+    {
+        remove_version(paths, name, |path| {
+            interrupt.check()?;
+            store::remove_owned_tree(path)
+                .map_err(|e| format!("无法删除 {}: {e}", display_path(path)))
+        })?;
+        println!("已删除版本 '{name}'。");
+    }
     Ok(())
 }
 

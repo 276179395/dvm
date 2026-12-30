@@ -9,6 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -16,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const DVM: &str = env!("CARGO_BIN_EXE_dvm");
 
@@ -559,11 +561,202 @@ fn deadline_beats_a_long_poll_even_if_work_finishes_late() {
 }
 
 #[test]
+fn gui_pipe_close_cancels_wait_without_stopping_desktop() {
+    let marker = format!("DVM_TEST_MARKER_GUI_CANCEL_{}", std::process::id());
+    let env = Env::new(&marker);
+    fs::write(env.home.join("block"), "1").unwrap();
+    let mut fake = FakePid::host(&env);
+    append_busy(&session_path(&env), now_ms());
+    let mut cli = env
+        .command(&[
+            "--cancel-on-stdin-close",
+            "use",
+            "--on-busy",
+            "wait",
+            "--timeout",
+            "10",
+            "--",
+            "work",
+        ])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = std::io::BufReader::new(cli.stderr.take().unwrap());
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut first).unwrap();
+    assert!(first.contains("请求取消"), "{first}");
+    fake.wait_for(&env, "flushing");
+    drop(cli.stdin.take());
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert!(!cli.wait().unwrap().success());
+    assert!(rest.contains("收到取消请求"), "{rest}");
+    fake.wait_for(&env, "released");
+    assert!(fake.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn list_json_marks_the_selected_version() {
+    let marker = format!("DVM_TEST_MARKER_GUI_LIST_{}", std::process::id());
+    let env = Env::new(&marker);
+    let output = env.run(&["list", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["can_adopt"], false);
+    assert_eq!(
+        report["profile"],
+        env.home.join("profiles").join("desktop").to_str().unwrap()
+    );
+    assert_eq!(
+        report["versions"],
+        json!([
+            {"name": "default", "active": true},
+            {"name": "work", "active": false},
+        ])
+    );
+}
+
+// Run a second copy of this test as the marked parent. Only its unmarked
+// PowerShell child should survive when the parent exits normally.
+fn run_fake_parent() {
+    let script = r#"
+        [IO.File]::WriteAllText('child.pid', [string]$PID)
+        for ($i = 0; $i -lt 600; $i++) {
+            if ([IO.File]::Exists('finish-child')) {
+                [IO.File]::WriteAllText('child-exiting', 'ok')
+                break
+            }
+            Start-Sleep -Milliseconds 50
+        }
+    "#;
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(25);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < until {
+        if Path::new("finish-root").exists() {
+            // Leave the child running until it receives finish-child.
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn orphaned_child_blocks_switch_and_is_not_killed() {
+    if std::env::args().any(|a| {
+        a.starts_with("DVM_TEST_MARKER_ORPHAN_")
+            && std::env::var("DVM_DSH_CMDLINE_MARKER").as_ref() == Ok(&a)
+    }) {
+        run_fake_parent();
+        return;
+    }
+    let marker = format!("DVM_TEST_MARKER_ORPHAN_{}", std::process::id());
+    let env = Env::new(&marker);
+    // libtest accepts multiple exact filters. The second is unique to this run.
+    let mut root = FakePid {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orphaned_child_blocks_switch_and_is_not_killed",
+                &marker,
+            ])
+            .env("DSH_HOME", &env.home)
+            .env_remove("DVM_HOME")
+            .env_remove("DVM_DSH_EXE")
+            .env("DVM_DSH_CMDLINE_MARKER", &marker)
+            .current_dir(&env.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    };
+    let wait_for = |name: &str| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = fs::read_to_string(env.home.join(name))
+                && !text.is_empty()
+            {
+                return text;
+            }
+            assert!(std::time::Instant::now() < until, "{name} did not arrive");
+            thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let pid = wait_for("child.pid");
+    append_busy(&session_path(&env), now_ms());
+    let mut dvm = spawn_dvm(
+        &env,
+        &[
+            "use",
+            "work",
+            "--on-busy",
+            "wait",
+            "--timeout",
+            "10",
+            "--poll-ms",
+            "400",
+        ],
+    );
+    let mut stderr = std::io::BufReader::new(dvm.stderr.take().unwrap());
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut first).unwrap();
+    fs::write(env.home.join("finish-root"), "ok").unwrap();
+    let status = dvm.wait().unwrap();
+    fs::write(env.home.join("finish-child"), "ok").unwrap();
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).unwrap();
+    assert_eq!(wait_for("child-exiting"), "ok");
+    assert!(first.contains("等待"), "{first}");
+    assert!(
+        !status.success() && rest.contains("残留 PID") && rest.contains(&pid),
+        "{rest}"
+    );
+    assert!(!root.is_alive());
+    env.assert_uses("default");
+}
+
+#[test]
+fn remove_requires_confirmation_and_documents_recycling() {
+    let env = Env::new(&format!("DVM_TEST_MARKER_RM_{}", std::process::id()));
+    let out = env.run(&["rm", "work"]);
+    assert!(!out.status.success() && stderr(&out).contains("--yes"));
+    let help = env.run(&["remove", "--help"]);
+    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("回收站"));
+    assert_eq!(
+        fs::read_to_string(env.version("work").join("settings.json")).unwrap(),
+        "work"
+    );
+    env.assert_uses("default");
+}
+
+#[test]
 fn independent_desktops_are_not_stopped_even_with_kill() {
     let marker = format!("DVM_TEST_MARKER_MULTIPLE_{}", std::process::id());
     let env = Env::new(&marker);
     let mut a = FakePid::spawn(&env);
     let mut b = FakePid::spawn(&env);
+    let status = env.run(&["status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.status.success() && text.contains("跳过工作状态判定"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("判定：") && !text.contains("全部完成"),
+        "{text}"
+    );
     let out = env.run(&["use", "work", "--on-busy", "kill"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("多个独立"), "{}", stderr(&out));

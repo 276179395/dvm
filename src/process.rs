@@ -88,6 +88,33 @@ impl DshSnapshot {
         Ok(())
     }
 
+    /// A process can lose its ancestry when a parent exits. Never treat a
+    /// missing tree member as exited solely because it is no longer detected.
+    pub fn check_departures(&self, next: &Self) -> Result<(), String> {
+        let remaining: HashSet<_> = next.family.iter().map(ProcInfo::identity).collect();
+        let mut live = Vec::new();
+        for member in &self.family {
+            let id = member.identity();
+            if !remaining.contains(&id)
+                && !os::has_exited(id).map_err(|e| {
+                    format!(
+                        "无法确认原 Desktop 进程 {} 已退出: {e}，profile 未改动",
+                        id.pid
+                    )
+                })?
+            {
+                live.push(id.pid.to_string());
+            }
+        }
+        if !live.is_empty() {
+            return Err(format!(
+                "原 Desktop 进程树仍有残留 PID {}，已中止，profile 未改动。请确认这些进程退出后重试。",
+                live.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
     /// Convert Windows FILETIME ticks to Unix milliseconds.
     pub fn cutoff_ms(&self) -> i64 {
         self.roots
@@ -431,7 +458,7 @@ fn snapshot_from_family(
     Ok(DshSnapshot { roots, family })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FrozenProc {
     pid: u32,
     creation_time: u64,
@@ -962,6 +989,23 @@ mod tests {
             disarmed: true,
         };
         assert!(tree.all_gone(), "stale identity must not be signalled");
+    }
+
+    #[test]
+    fn missing_tree_members_require_confirmed_exit() {
+        let mut child = proc_with_exe("app", "app");
+        child.pid = std::process::id();
+        child.creation_time = os::process_creation_time(child.pid).unwrap().unwrap();
+        let mut old = DshSnapshot {
+            roots: vec![],
+            family: vec![child.clone()],
+        };
+        let empty = DshSnapshot::default();
+        let error = old.check_departures(&empty).unwrap_err();
+        assert!(error.contains(&child.pid.to_string()));
+        old.check_departures(&old).unwrap();
+        old.family[0].creation_time += 1;
+        old.check_departures(&empty).unwrap();
     }
 
     #[test]
